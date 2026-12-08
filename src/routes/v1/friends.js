@@ -27,6 +27,8 @@
 //   registry). A mute changes only the muter's own view: the other is never told.
 // - An in-app invite: NOT_FRIENDS unless accepted friends with no block either way; RATE_LIMITED 60 an hour
 //   (friend-invite-uid) and one a pair per 10 s (friend-invite-pair, the inviter to the invitee: gap-fill).
+// - Accept, decline, DELETE /v1/friends and DELETE /v1/blocks: RATE_LIMITED past WRITES_PER_HOUR together
+//   (friend-write-uid; gap-fill: the spec names none; generous, so only a script meets it).
 // - The long-poll: RATE_LIMITED past SOCIAL_POLLS_PER_HOUR (social-poll-uid). Gap-fill, against the spec's 120 an
 //   hour: a held poll answered at `wait` is followed at once by the next, so a client polling as the contract says
 //   makes ~144 an hour when nothing happens, plus one per change; 120 would refuse it within the hour. 360 leaves it
@@ -46,6 +48,7 @@ const BLOCKS_PER_HOUR = 60;
 const INVITES_PER_HOUR = 60;
 const PAIR_INVITE_MS = 10 * 1000;
 const SOCIAL_POLLS_PER_HOUR = 360;
+const WRITES_PER_HOUR = 300;
 const SINCE_MAX = 64;
 const USERNAME_MAX = 255;
 
@@ -81,6 +84,8 @@ function registerFriendRoutes(router, {
     if (me.guest) fail('ACCOUNT_REQUIRED');
     return me;
   }
+
+  const writeLimit = (me) => rateLimited(limiter.hit('friend-write-uid', String(me.user_id), WRITES_PER_HOUR, HOUR_MS));
 
   const flagOn = (req, res, next) => {
     requireFriendsOn(config);
@@ -120,6 +125,7 @@ function registerFriendRoutes(router, {
   router.post('/friends/requests/:user_id/accept', requireSession, flagOn, route(async (req, res) => {
     const from = requireUserId(req.params.user_id);
     const me = await friendAccount(req);
+    writeLimit(me);
     const r = await friends.acceptFriendRequest(me.user_id, from, { now: now() });
     if (r.error === 'gone') fail('AUTH_INVALID');
     if (r.error === 'guest') fail('ACCOUNT_REQUIRED');
@@ -132,6 +138,7 @@ function registerFriendRoutes(router, {
   router.post('/friends/requests/:user_id/decline', requireSession, flagOn, route(async (req, res) => {
     const from = requireUserId(req.params.user_id);
     const me = await friendAccount(req);
+    writeLimit(me);
     if (await friends.declineFriendRequest(me.user_id, from)) social.changed([me.user_id, from]);
     sendOk(res, {});
   }));
@@ -139,9 +146,13 @@ function registerFriendRoutes(router, {
   router.delete('/friends/:user_id', requireSession, flagOn, route(async (req, res) => {
     const other = requireUserId(req.params.user_id);
     const me = await friendAccount(req);
-    await friends.removeFriend(me.user_id, other);
-    // Gap-fill: the pair's in-app invites go with the friendship (one could not be followed any more).
-    social.pairEnded(me.user_id, other);
+    writeLimit(me);
+    if (await friends.removeFriend(me.user_id, other)) {
+      // Gap-fill: the pair's in-app invites go with the friendship, and the follows join_user {friend} made between
+      // them (neither could be followed any more); a follow from an invite link stands, as the link does.
+      social.pairEnded(me.user_id, other);
+      if (match) await match.dropFollowsBetween(me.user_id, other, { friendOnly: true });
+    }
     sendOk(res, {});
   }));
 
@@ -152,21 +163,36 @@ function registerFriendRoutes(router, {
     rateLimited(limiter.hit('friend-invite-pair', `${me.user_id}>${to}`, 1, PAIR_INVITE_MS));
     const rel = to === me.user_id ? { friends: false } : await friends.friendRelation(me.user_id, to);
     if (!rel.friends || rel.blocked) fail('NOT_FRIENDS');
-    sendOk(res, { invite: social.invite(me.user_id, me.username, to) });
+    const invite = social.invite(me.user_id, me.username, to);
+    // A block or unfriend that landed between the check and the invite dropped the pair's invites before this one
+    // existed: look again now it does, and take it back (its write commits before its route drops anything, so one of
+    // the two always sees the other).
+    let still = false;
+    try {
+      const again = await friends.friendRelation(me.user_id, to);
+      still = again.friends && !again.blocked;
+    } finally {
+      if (!still) social.dropInvite(me.user_id, to);
+    }
+    if (!still) fail('NOT_FRIENDS');
+    sendOk(res, { invite });
   }));
 
   router.get('/me/social', requireSession, flagOn, route(async (req, res) => {
-    const me = await friendAccount(req);
-    rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
-    const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
-    // A held poll whose client goes away: res 'close' before the response ended (Node 16+: req's own 'close' is not
-    // the connection's).
+    // A poll whose client goes away: res 'close' before the response ended (Node 16+: req's own 'close' is not the
+    // connection's). Listened for before the first await, so a client gone during the account's lookup is never held
+    // (it would take the account's one held poll from a live device).
     const gone = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) gone.abort();
     };
     res.on('close', onClose);
+    if (req.socket && req.socket.destroyed) gone.abort();
     try {
+      const me = await friendAccount(req);
+      rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
+      const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
+      if (gone.signal.aborted) return;
       const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal });
       if (data === null || gone.signal.aborted) return;
       sendOk(res, data);
@@ -202,6 +228,7 @@ function registerFriendRoutes(router, {
   router.delete('/blocks/:user_id', requireSession, route(async (req, res) => {
     const other = requireUserId(req.params.user_id);
     const me = await account(req);
+    writeLimit(me);
     if (await friends.removeBlock(me.user_id, other)) social.changed([me.user_id]);
     sendOk(res, {});
   }));
@@ -214,5 +241,5 @@ function registerFriendRoutes(router, {
 
 module.exports = {
   registerFriendRoutes, requireFriendsOn, friendsOff, FRIENDS_OFF, CANT_ADD, REQUESTS_PER_HOUR, BLOCKS_PER_HOUR,
-  INVITES_PER_HOUR, PAIR_INVITE_MS, SOCIAL_POLLS_PER_HOUR,
+  INVITES_PER_HOUR, PAIR_INVITE_MS, SOCIAL_POLLS_PER_HOUR, WRITES_PER_HOUR,
 };

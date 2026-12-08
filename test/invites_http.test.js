@@ -248,6 +248,25 @@ test('join_user: VALIDATION (flag off, no invite), INVITE_INVALID (unknown, expi
   assert.ok(INVITE_ID_RE.test(id));
 });
 
+test('join_user {invite}: a block landing between the check and the join leaves no follow (RJ 496), INVITE_INVALID', async (t) => {
+  const s = await start(t);
+  const id = (await s.mint(7)).body.data.invite.id;
+  const real = s.friends.blockedEitherWay;
+  let calls = 0;
+  s.friends.blockedEitherWay = async (a, b) => {
+    const was = await real(a, b);
+    if (calls++ === 0) {
+      // The block, in full: its write, then its route dropping the follows that exist (none yet).
+      await s.friends.setBlock(7, 8, 'block');
+      await s.reg.dropFollowsBetween(7, 8);
+    }
+    return was;
+  };
+  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'INVITE_INVALID');
+  assert.equal(calls, 2, 'the measurement: the stale read, then the check after the join');
+  assert.equal(s.reg.holds(8), false, 'no follow left');
+});
+
 test('join_user: queued kind follow naming the inviter; the inviter quickplays; the follower\'s poll answers ok with a token for that lobby', async (t) => {
   const s = await start(t);
   const id = (await s.mint(7)).body.data.invite.id;

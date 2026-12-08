@@ -690,12 +690,12 @@ function createMatchRegistry({
           }
           if (l.state !== 'BOOTING' && queueFull()) return err('NO_CAPACITY');
           const target = { type: 'lobby', lobbyId: l.id, host: false, waitForRoom: true, invited: true };
-          return { result: 'queued', queued: queuedView(enqueue({ ...who, follows: inviter.uid, target })) };
+          return { result: 'queued', queued: queuedView(enqueue({ ...who, follows: inviter.uid, viaFriend: inviter.friend === true, target })) };
         }
         // A follow can only end in a lobby of the caller's protocol, which must be one this box can run.
         if (route.result !== 'ok') return err('SERVER_BEHIND');
         const target = { type: 'follow', inviterUid: inviter.uid, inviterName: String(inviter.uname || 'your friend') };
-        return { result: 'queued', queued: queuedView(enqueue({ ...who, kind: 'follow', follows: inviter.uid, target })) };
+        return { result: 'queued', queued: queuedView(enqueue({ ...who, kind: 'follow', follows: inviter.uid, viaFriend: inviter.friend === true, target })) };
       }
 
       if (route.result !== 'ok') return err('SERVER_BEHIND');
@@ -975,12 +975,14 @@ function createMatchRegistry({
   // A block between users a and b (RJ 496): every ticket join_user made for one to follow the other goes (a follow,
   // or the lobby wait it started as or turned into), and with it any seat it was admitted to. The next poll of a
   // dropped ticket answers QUEUE_TICKET_INVALID, as for any ticket the registry no longer holds (gap-fill: dropped, not
-  // failed, so the blocked player learns nothing). Resolves how many went.
-  function dropFollowsBetween(a, b) {
+  // failed, so the blocked player learns nothing). friendOnly (the end of a friendship): only the tickets join_user
+  // {friend} made; a follow from an invite link stands, as the link does. Resolves how many went.
+  function dropFollowsBetween(a, b, { friendOnly = false } = {}) {
     return locked(async () => {
       let n = 0;
       for (const [id, t] of tickets) {
         if (!((t.uid === a && t.follows === b) || (t.uid === b && t.follows === a))) continue;
+        if (friendOnly && !t.viaFriend) continue;
         if (t.admitted) {
           const l = lobbies.get(t.admitted.lobbyId);
           if (l) l.seats.delete(t.admitted.seat);

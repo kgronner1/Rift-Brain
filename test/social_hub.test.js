@@ -342,3 +342,36 @@ test('an account deleted: the held polls naming it are read again, and its invit
   await p.promise;
   assert.deepEqual([p.value.friends, p.value.invites], [[], []]);
 });
+
+test('a poll whose client went before it began: null at once, no activity, and the held poll of another device stays', async () => {
+  const { hub } = makeHub();
+  const v = (await hub.poll(1, {})).version;
+  const live = start(hub, 1, { since: v, waitSec: 25 });
+  await tick();
+  assert.equal(hub.held.size, 1, 'the measurement: held');
+  const ac = new AbortController();
+  ac.abort();
+  assert.equal(await hub.poll(1, { since: v, waitSec: 25, signal: ac.signal }), null);
+  assert.equal(await hub.poll(2, { since: v, waitSec: 25, signal: ac.signal }), null);
+  await tick();
+  assert.equal(live.done, false, 'not superseded');
+  assert.equal(hub.online.has(2), false, 'not counted as activity');
+});
+
+test('bookkeeping: change counters and poll numbers for accounts not polling go at the next sweep; a delete forgets the poll number', async () => {
+  const { hub, advance } = makeHub();
+  hub.changed(Array.from({ length: 50 }, (_, i) => 1000 + i));
+  assert.equal(hub.counts.gen, 50, 'the measurement: counted');
+  await hub.poll(3, {});
+  const v = (await hub.poll(1, {})).version;
+  const held = start(hub, 1, { since: v, waitSec: 25 });
+  await tick();
+  hub.changed([1, 3]);
+  await tick();
+  assert.equal(held.done, false, 'held still: nothing it sees changed');
+  advance(ONLINE_MS);
+  hub.sweep();
+  assert.deepEqual(hub.counts, { gen: 1, seq: 1, seen: 1 }, 'only account 1, whose held poll was answered at 25 s (3 polled 40 s ago)');
+  hub.userDeleted(1);
+  assert.equal(hub.counts.seq, 0);
+});

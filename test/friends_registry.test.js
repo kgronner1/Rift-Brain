@@ -122,3 +122,18 @@ test('dropFollowsBetween: drops the follows either way (and an admitted seat), n
   assert.deepEqual(calls, [[c.uid]]);
   assert.equal(m.reg.poll(qc.queued.ticket, c.install), null);
 });
+
+test('dropFollowsBetween friendOnly (the end of a friendship): only join_user {friend}\'s tickets go; an invite link\'s follow stands', async () => {
+  const m = makeRegistry();
+  const a = player();
+  const byLink = follower(a);
+  const byFriend = player({ mode: 'join_user', inviter: { uid: a.uid, uname: a.uname, friend: true } });
+  const ql = await m.reg.join(byLink);
+  const qf = await m.reg.join(byFriend);
+  assert.deepEqual([ql.queued.kind, qf.queued.kind], ['follow', 'follow']);
+  assert.equal(await m.reg.dropFollowsBetween(a.uid, byLink.uid, { friendOnly: true }), 0);
+  assert.equal(await m.reg.dropFollowsBetween(byFriend.uid, a.uid, { friendOnly: true }), 1);
+  assert.equal(m.reg.poll(qf.queued.ticket, byFriend.install), null);
+  assert.equal(m.reg.poll(ql.queued.ticket, byLink.install).result, 'queued');
+  assert.equal(await m.reg.dropFollowsBetween(a.uid, byLink.uid), 1, 'a block drops it');
+});

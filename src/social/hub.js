@@ -195,6 +195,8 @@ function createSocialHub({
   // outgoing, blocked, invites}), or null when `signal` aborted while it was held (the client went away). waitSec: the
   // client's `wait` (clamped here). Rejects when the database read fails.
   async function poll(uid, { since = null, waitSec = 0, signal = null } = {}) {
+    // Gone before it began: it neither counts as activity nor takes the account's held poll from another device.
+    if (signal && signal.aborted) return null;
     const mine = (seq.get(uid) || 0) + 1;
     seq.set(uid, mine);
     touch(uid);
@@ -285,6 +287,7 @@ function createSocialHub({
     }
     for (const e of held.values()) if (e.ids.has(uid)) touched.push(e.uid);
     seen.delete(uid);
+    seq.delete(uid);
     changed(touched);
   }
 
@@ -310,12 +313,11 @@ function createSocialHub({
       }
     }
     for (const [uid, at] of seen) {
-      if (!held.has(uid) && t - at >= ONLINE_MS) {
-        seen.delete(uid);
-        seq.delete(uid);
-        gen.delete(uid);
-      }
+      if (!held.has(uid) && t - at >= ONLINE_MS) seen.delete(uid);
     }
+    // A change counter or poll number matters only while the account polls (a read under way, a held poll): the rest
+    // go, so a write naming any account (a block, a request) leaves nothing behind for long.
+    for (const m of [gen, seq]) for (const uid of m.keys()) if (!held.has(uid) && !seen.has(uid)) m.delete(uid);
     if (lapsed.length) presenceChanged(lapsed);
   }
 
@@ -342,6 +344,7 @@ function createSocialHub({
     get held() { return held; },
     get invites() { return invites; },
     get online() { return online; },
+    get counts() { return { gen: gen.size, seq: seq.size, seen: seen.size }; },
   };
 }
 

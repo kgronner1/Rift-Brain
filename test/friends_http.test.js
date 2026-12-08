@@ -12,7 +12,7 @@ const { createRemoteConfig } = require('../src/config/remote');
 const { signSession, verify } = require('../src/auth/tokens');
 const { CODES } = require('../src/contract/codes');
 const { createSocialHub } = require('../src/social/hub');
-const { SOCIAL_POLLS_PER_HOUR } = require('../src/routes/v1/friends');
+const { SOCIAL_POLLS_PER_HOUR, WRITES_PER_HOUR } = require('../src/routes/v1/friends');
 const { SESSION_KEY, JOIN_KEY, LOBBY_MASTER_KEY, FP_A, ENV, makeRegistry, beat, quietLogger, lobbyKey } = require('./match_fixture');
 const { fakeFriends } = require('./friends_fixture');
 
@@ -483,4 +483,129 @@ test('internal: GET /internal/v1/users/:id/mutes lists mutes and blocks either w
   assert.deepEqual((await get('/users/4040/mutes')).body.data, { user_id: 4040, muted_user_ids: [] });
   assert.equal((await get('/users/x/mutes')).body.error.code, 'VALIDATION');
   assert.equal((await get('/users/7/mutes', '00'.repeat(32))).status, 401);
+});
+
+
+// RJ 496 review: the races between a block (or the end of a friendship) and a join or an invite. Each forces the
+// interleaving: the join's or invite's check reads the friendship as it was, then the block lands in full (its write,
+// and its route dropping the invites and follows that existed), and only then does the join or invite act.
+
+// Makes the next friendRelation(a, b) call answer as things stand, then run <between> before returning.
+function raceRelation(s, between) {
+  const real = s.friends.friendRelation;
+  let fired = 0;
+  s.friends.friendRelation = async (a, b) => {
+    const rel = await real(a, b);
+    if (fired++ === 0) await between();
+    return rel;
+  };
+  return () => fired;
+}
+
+test('race: a block landing between join_user {friend}\'s check and its join leaves no follow, and is NOT_FRIENDS', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  const fired = raceRelation(s, async () => {
+    ok(await s.call('POST', '/v1/blocks', { uid: 7, body: { user_id: 8, kind: 'block' } }));
+  });
+  const r = await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_user', friend: 7 } });
+  assert.equal(fired(), 2, 'the measurement: the stale read, then the check after the join');
+  assert.ok(s.friends.blocks.has('7>8'), 'the block landed in between');
+  assertError(r, 'NOT_FRIENDS');
+  assert.equal(s.reg.holds(8), false, 'no follow ticket left');
+});
+
+test('race: a block landing between join_user {friend}\'s check and a seat beside the friend releases the seat', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  const q7 = await s.call('POST', '/v1/match/join', { body: { mode: 'quickplay' } });
+  const lobby = [...s.reg.lobbies.values()][0];
+  await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
+  ok(await s.call('GET', `/v1/queue/${q7.body.queued.ticket}`));
+  raceRelation(s, async () => {
+    ok(await s.call('POST', '/v1/blocks', { uid: 8, body: { user_id: 7, kind: 'block' } }));
+  });
+  assertError(await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_user', friend: 7 } }), 'NOT_FRIENDS');
+  assert.ok(![...lobby.seats.values()].some((x) => x.uid === 8), 'the reservation went');
+  assert.equal(s.reg.holds(8), false);
+});
+
+test('race: an unfriend landing between join_user {friend}\'s check and its join leaves no follow', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  raceRelation(s, async () => {
+    ok(await s.call('DELETE', '/v1/friends/8', { uid: 7 }));
+  });
+  assertError(await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_user', friend: 7 } }), 'NOT_FRIENDS');
+  assert.equal(s.reg.holds(8), false);
+});
+
+test('race: a block landing between an in-app invite\'s check and the invite takes it back: NOT_FRIENDS, nothing on the banner', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  const fired = raceRelation(s, async () => {
+    ok(await s.call('POST', '/v1/blocks', { uid: 8, body: { user_id: 7, kind: 'block' } }));
+  });
+  assertError(await s.call('POST', '/v1/friends/8/invite'), 'NOT_FRIENDS');
+  assert.equal(fired(), 2, 'the measurement: the stale read, then the check after the invite');
+  assert.equal(s.social.invites.size, 0);
+  assert.deepEqual(ok(await s.poll(8)).invites, []);
+});
+
+test('unfriend: drops the pair\'s join_user {friend} follows (not an invite link\'s), wakes nobody when there was nothing to end; writes are limited', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  const f = await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_user', friend: 7 } });
+  assert.equal(f.body.queued.kind, 'follow');
+  const ended = [];
+  const real = s.social.pairEnded;
+  s.social.pairEnded = (a, b) => { ended.push([a, b]); real(a, b); };
+  ok(await s.call('DELETE', '/v1/friends/8'));
+  assert.deepEqual(ended, [[7, 8]]);
+  assertError(await s.call('GET', `/v1/queue/${f.body.queued.ticket}`, { uid: 8 }), 'QUEUE_TICKET_INVALID');
+  ok(await s.call('DELETE', '/v1/friends/8'));
+  ok(await s.call('DELETE', '/v1/friends/12'));
+  assert.deepEqual(ended, [[7, 8]], 'nothing deleted, nothing told');
+
+  for (let i = 3; i < WRITES_PER_HOUR; i++) ok(await s.call('DELETE', `/v1/blocks/${9 + (i % 3)}`)); // 3 above
+  assertError(await s.call('POST', '/v1/friends/requests/9/decline'), 'RATE_LIMITED', 'one budget for accept, decline, unfriend, unblock');
+  assert.equal((await s.call('DELETE', '/v1/blocks/9', { uid: 8 })).status, 200, 'per account');
+});
+
+test('the long-poll: a client gone while its account is looked up is never held, and takes no device\'s held poll', async (t) => {
+  const s = await start(t);
+  const v = ok(await s.poll(7)).version;
+  const live = s.poll(7, `?since=${encodeURIComponent(v)}&wait=25`);
+  let liveDone = false;
+  live.then(() => { liveDone = true; });
+  for (let i = 0; i < 100 && s.social.held.size === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  const first = s.social.held.get(7);
+  assert.ok(first, 'the measurement: the first device\'s poll is held');
+
+  let release;
+  let reached;
+  const atLookup = new Promise((r) => { reached = r; });
+  const gate = new Promise((r) => { release = r; });
+  const realFind = s.friends.findAccount;
+  s.friends.findAccount = async (uid) => {
+    s.friends.findAccount = realFind;
+    reached();
+    await gate;
+    return realFind(uid);
+  };
+  const req = http.request({
+    host: '127.0.0.1', port: s.port, path: `/v1/me/social?since=${encodeURIComponent(v)}&wait=25`, method: 'GET',
+    headers: { ...headers({ 'X-RJ-Install': 'install-7b' }), Authorization: `Bearer ${s.session(7)}` },
+  });
+  req.on('error', () => {});
+  req.end();
+  await atLookup;
+  req.destroy();
+  await new Promise((r) => setTimeout(r, 50));
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(s.social.held.get(7), first, 'the first device\'s poll is still the held one');
+  assert.equal(liveDone, false, 'and was not answered');
+  s.advance(25 * 1000);
+  assert.equal(ok(await live).version, v);
 });

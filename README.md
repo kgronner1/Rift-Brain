@@ -795,11 +795,16 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
   not an accepted friend, or across a block). **Limits** (in memory, per account an hour): requests 30
   (`friend-request-uid`), blocks 60 (`block-uid`), invites 60 (`friend-invite-uid`) and one a pair per 10 s
   (`friend-invite-pair`), polls 360 (`social-poll-uid`; the spec's 120 would refuse a client holding polls as it
-  says, ~144 an hour with nothing happening).
+  says, ~144 an hour with nothing happening), and accept, decline, unfriend and unblock 300 together
+  (`friend-write-uid`).
 - **A block** also ends the friendship and any request both ways, drops the in-app invites both ways, and drops every
   follow ticket between the two (`registry.dropFollowsBetween`: its next poll is `QUEUE_TICKET_INVALID`, the blocked
   player told nothing more). `join_user {invite}` across a block is `INVITE_INVALID`. A mute changes only the muter's
-  own view. Both filter emotes: `GET /internal/v1/users/:id/mutes` -> `{user_id, muted_user_ids}`, every account with
+  own view. Ending a friendship drops the pair's in-app invites and the follows `join_user {friend}` made between
+  them (a follow from an invite link stands, as the link does). A block or unfriend can land between a join's or an
+  invite's check and its act: `join_user` and `POST /v1/friends/:user_id/invite` look again once their ticket, seat
+  or invite exists, and take it back (`NOT_FRIENDS`, or `INVITE_INVALID` for a link); the block's write commits
+  before its route drops anything, so one side always sees the other. Both filter emotes: `GET /internal/v1/users/:id/mutes` -> `{user_id, muted_user_ids}`, every account with
   a row either way, for the game server as each player takes a seat.
 - **The long-poll** (`GET /v1/me/social`): the view is `{version, poll_after_ms, friends: [{user_id, username,
   presence}], incoming / outgoing: [{user_id, username, at}], blocked: [{user_id, username, kind}], invites: [{id,

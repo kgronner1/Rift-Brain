@@ -42,6 +42,25 @@ function registerMatchRoutes(router, {
   requireSession, match, config, now = () => Date.now(), findUser = findUserInDb, invites = inviteStorage,
   friends = friendStorage, social = null,
 }) {
+  // RJ 496: a block (or, for {friend}, the friendship's end) that landed between the checks above and the join. Its
+  // route dropped the follows between the two before this one's ticket or seat existed, so this join undoes its own
+  // (the caller's only reservation and tickets: a join gives up the rest) and is refused, as it would have been a
+  // moment later. The block's write commits before its route drops anything, so one of the two always sees the other.
+  async function recheckJoin(uid, inviterUid, asFriend) {
+    let ok = false;
+    try {
+      if (asFriend) {
+        const rel = await friends.friendRelation(uid, inviterUid);
+        ok = rel.friends && !rel.blocked;
+      } else {
+        ok = !(await friends.blockedEitherWay(uid, inviterUid));
+      }
+    } finally {
+      if (!ok) await match.releasePlayer(uid);
+    }
+    if (!ok) fail(asFriend ? 'NOT_FRIENDS' : 'INVITE_INVALID');
+  }
+
   router.post('/match/join', requireSession, route(async (req, res) => {
     const b = body(req);
     if (!MODES.includes(b.mode)) fail('VALIDATION', { message: 'Choose quickplay, create_private, join_private or join_user.' });
@@ -64,7 +83,7 @@ function registerMatchRoutes(router, {
       if (user.guest) fail('ACCOUNT_REQUIRED');
       const rel = friendId === user.user_id ? { friends: false } : await friends.friendRelation(user.user_id, friendId);
       if (!rel.friends || rel.blocked) fail('NOT_FRIENDS');
-      inviter = { uid: friendId, uname: rel.username };
+      inviter = { uid: friendId, uname: rel.username, friend: true };
     } else if (b.mode === 'join_user') {
       const id = inviteStorage.normalizeInviteId(b.invite);
       const invite = id ? await invites.findInvite(id, { now: now() }) : null;
@@ -78,6 +97,7 @@ function registerMatchRoutes(router, {
       mode: b.mode, code: b.code, inviter, uid: user.user_id, uname: user.username, install: c.install,
       wire: c.wire, fp: c.fp.toLowerCase(),
     });
+    if (inviter && r.result !== 'error') await recheckJoin(user.user_id, inviter.uid, friendId !== null);
     if (friendId !== null && r.result !== 'error' && social) social.dropInvite(friendId, user.user_id);
     answer(res, r);
   }));
