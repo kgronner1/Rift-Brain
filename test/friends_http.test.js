@@ -257,8 +257,11 @@ test('the long-poll: guests ACCOUNT_REQUIRED, flag off VALIDATION; held over a r
   assertError(await s.poll(7), 'VALIDATION', { message: 'Friends are off right now.' });
   s.view.flags.friends = true;
 
-  const first = ok(await s.poll(7));
+  // The client's first poll: wait, no since. Answered at once.
+  const first = ok(await s.poll(7, '?wait=25'));
+  assert.equal(s.social.held.size, 0);
   assert.deepEqual(Object.keys(first), ['version', 'poll_after_ms', 'friends', 'incoming', 'outgoing', 'blocked', 'invites']);
+  assert.equal(first.poll_after_ms, 0);
   const held = s.poll(7, `?since=${encodeURIComponent(first.version)}&wait=25`);
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(s.social.held.size, 1, 'held at the hub');

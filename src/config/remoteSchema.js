@@ -57,8 +57,9 @@ const CLAMPS = Object.freeze({
   'tunables.join_connect_timeout_ms': [1000, 15000],
   'tunables.handshake_timeout_ms': [1000, 15000],
   // RJ 496: the `wait` the client asks GET /v1/me/social for, seconds. The brain holds a poll at most 25 s whatever is
-  // asked; at least 1, since a poll that is never held would be answered at once, over and over (gap-fill).
-  'tunables.social_wait_sec': [1, 25],
+  // asked; below 5 a held poll is barely held and every client polls near its floor. The client's
+  // RemoteConfigSchema.gd has the same [5, 25] (it clamps and counts a rejection, so a publish fails either way).
+  'tunables.social_wait_sec': [5, 25],
 });
 
 function isObject(v) {

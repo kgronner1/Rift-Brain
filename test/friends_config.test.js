@@ -48,11 +48,11 @@ test('flags.friends: the strict check requires a boolean; the tolerant reader ke
   assert.deepEqual([c.view.flags.friends, c.rejected], [false, ['flags.friends: must be true or false']]);
 });
 
-test('tunables.social_wait_sec: clamped [1, 25] (the brain\'s cap); required by the strict check, as every tunable is', () => {
-  assert.deepEqual(CLAMPS['tunables.social_wait_sec'], [1, WAIT_CAP_SEC]);
+test('tunables.social_wait_sec: clamped [5, 25] as the client\'s RemoteConfigSchema.gd is (the top is the brain\'s cap); required by the strict check, as every tunable is', () => {
+  assert.deepEqual(CLAMPS['tunables.social_wait_sec'], [5, WAIT_CAP_SEC]);
   assert.equal(WAIT_CAP_SEC, 25);
   assert.deepEqual(problems((d) => { d.tunables.social_wait_sec = 26; }), ['tunables.social_wait_sec: must be at most 25, got 26']);
-  assert.deepEqual(problems((d) => { d.tunables.social_wait_sec = 0; }), ['tunables.social_wait_sec: must be at least 1, got 0']);
+  assert.deepEqual(problems((d) => { d.tunables.social_wait_sec = 4; }), ['tunables.social_wait_sec: must be at least 5, got 4']);
   assert.deepEqual(problems((d) => { delete d.tunables.social_wait_sec; }), ['tunables.social_wait_sec: is missing']);
 });
 
