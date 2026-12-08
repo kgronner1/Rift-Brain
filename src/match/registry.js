@@ -39,6 +39,14 @@
 //   1 + followers (at most a whole lobby), and spawns for them as for that many players.
 // - Follow tickets wait on a person, not on capacity: they do not count against server.lobby_queue_max.
 //
+// Friends (RJ 496; Wobble Planet specs/friends.md, 2.2, 2.3): join_user {friend} reaches join() exactly as an invite
+// does (the route checks the friendship), and every ticket join_user makes remembers whom it follows (`follows`), so a
+// block between the two drops it (dropFollowsBetween). Presence: a player holding a seat (reserved or taken; their
+// reservation's lobby if they hold one, as seatLobby picks) is `match` in an INGAME or POSTGAME lobby, else `lobby`
+// (PREGAME, and BOOTING, gap-fill: not yet a match). The registry keeps that map and, after every operation that can
+// change a seat or a state (everything under the lock, leave() and playerJoined()), tells its presence listeners which
+// players' presence changed (onPresence): the social hub wakes their friends' held polls. A hook, not a timer.
+//
 // - Routing: a client on (wire, fp) plays only in (wire, fp) lobbies; manifest.js says which pairs are deployed.
 // - A join token reserves a seat for its 60 s; capacity is seated humans (players and spectators) + reservations + bots
 //   < 4.
@@ -131,12 +139,52 @@ function createMatchRegistry({
   let lastLogMaintenance = -Infinity;
   let lock = Promise.resolve();
   const brainUrl = brainUrlFor(env);
+  // uid -> 'lobby' | 'match' (RJ 496), as of the last notePresence(); and who hears of a change.
+  let presence = new Map();
+  const presenceListeners = [];
 
-  // Serialises everything that awaits (spawns, process listing) so two joins never take the same port.
+  // Serialises everything that awaits (spawns, process listing) so two joins never take the same port. Whatever ran
+  // may have moved a seat: presence is compared afterwards.
   function locked(fn) {
-    const run = lock.then(fn, fn);
+    const run = lock.then(fn, fn).finally(notePresence);
     lock = run.catch(() => {});
     return run;
+  }
+
+  // --- presence (RJ 496) -------------------------------------------------------------------------------------------
+
+  function computePresence() {
+    const out = new Map();
+    const reserved = new Set();
+    for (const l of lobbies.values()) {
+      const where = l.state === 'INGAME' || l.state === 'POSTGAME' ? 'match' : 'lobby';
+      for (const s of l.seats.values()) {
+        if (s.status === 'reserved') {
+          if (!reserved.has(s.uid)) out.set(s.uid, where);
+          reserved.add(s.uid);
+        } else if (!reserved.has(s.uid) && !out.has(s.uid)) {
+          out.set(s.uid, where);
+        }
+      }
+    }
+    return out;
+  }
+
+  // Compares presence with the last time and tells the listeners whose changed. Never throws.
+  function notePresence() {
+    const next = computePresence();
+    const changed = [];
+    for (const [uid, p] of next) if (presence.get(uid) !== p) changed.push(uid);
+    for (const uid of presence.keys()) if (!next.has(uid)) changed.push(uid);
+    presence = next;
+    if (!changed.length) return;
+    for (const fn of presenceListeners) {
+      try {
+        fn(changed);
+      } catch (e) {
+        logger.error(`[match] a presence listener failed: ${e.message}`);
+      }
+    }
   }
 
   const inGrace = () => now() - bootedAt < bootGraceMs;
@@ -642,12 +690,12 @@ function createMatchRegistry({
           }
           if (l.state !== 'BOOTING' && queueFull()) return err('NO_CAPACITY');
           const target = { type: 'lobby', lobbyId: l.id, host: false, waitForRoom: true, invited: true };
-          return { result: 'queued', queued: queuedView(enqueue({ ...who, target })) };
+          return { result: 'queued', queued: queuedView(enqueue({ ...who, follows: inviter.uid, target })) };
         }
         // A follow can only end in a lobby of the caller's protocol, which must be one this box can run.
         if (route.result !== 'ok') return err('SERVER_BEHIND');
         const target = { type: 'follow', inviterUid: inviter.uid, inviterName: String(inviter.uname || 'your friend') };
-        return { result: 'queued', queued: queuedView(enqueue({ ...who, kind: 'follow', target })) };
+        return { result: 'queued', queued: queuedView(enqueue({ ...who, kind: 'follow', follows: inviter.uid, target })) };
       }
 
       if (route.result !== 'ok') return err('SERVER_BEHIND');
@@ -720,6 +768,7 @@ function createMatchRegistry({
     if (t.admitted) {
       const l = lobbies.get(t.admitted.lobbyId);
       if (l) l.seats.delete(t.admitted.seat);
+      notePresence();
     }
     return { result: 'ok', data: {} };
   }
@@ -829,6 +878,7 @@ function createMatchRegistry({
     }
     lobby.everSeated.add(b.user_id);
     lobby.emptySince = null;
+    notePresence();
     return { result: 'ok', data: {} };
   }
 
@@ -922,6 +972,31 @@ function createMatchRegistry({
     });
   }
 
+  // A block between users a and b (RJ 496): every ticket join_user made for one to follow the other goes (a follow,
+  // or the lobby wait it started as or turned into), and with it any seat it was admitted to. The next poll of a
+  // dropped ticket answers QUEUE_TICKET_INVALID, as for any ticket the registry no longer holds (gap-fill: dropped, not
+  // failed, so the blocked player learns nothing). Resolves how many went.
+  function dropFollowsBetween(a, b) {
+    return locked(async () => {
+      let n = 0;
+      for (const [id, t] of tickets) {
+        if (!((t.uid === a && t.follows === b) || (t.uid === b && t.follows === a))) continue;
+        if (t.admitted) {
+          const l = lobbies.get(t.admitted.lobbyId);
+          if (l) l.seats.delete(t.admitted.seat);
+        }
+        tickets.delete(id);
+        n++;
+      }
+      return n;
+    });
+  }
+
+  // Where user <uid> is (RJ 496): 'match' or 'lobby' while they hold a seat, else null.
+  function presenceOf(uid) {
+    return presence.get(uid) || null;
+  }
+
   // Whether lobby <lobbyId> is a private one (RJ 498: its matches earn no stats): spawned for create_private, or adopted
   // from a heartbeat naming its code.
   function isPrivate(lobbyId) {
@@ -942,6 +1017,10 @@ function createMatchRegistry({
     join, poll, leave, heartbeat, playerJoined, playerLeft, verifiedSeat, isPrivate, sweep, drain,
     releasePlayer: dropPlayer,
     holds,
+    dropFollowsBetween,
+    presenceOf,
+    // fn(uids): the players whose presence changed (RJ 496). Called after the change, synchronously; must not throw.
+    onPresence(fn) { presenceListeners.push(fn); },
     inGrace,
     start() {
       bootedAt = now();

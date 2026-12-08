@@ -18,6 +18,9 @@
 //     answers ok with balance 0 and every entry rejected, reason "no such user"; one with no user_stats row, INTERNAL.
 //   GET  /internal/v1/users/:id/accolades
 //   GET  /internal/v1/users/:id/player-card
+//   GET  /internal/v1/users/:id/mutes       -> {user_id, muted_user_ids}: every account with a mute or block row either
+//     way with this one (RJ 496; Wobble Planet specs/friends.md, 2.5), ascending; a deleted account answers []. The game
+//     server reads it as each account takes a seat and refuses an emote between a pair named here.
 // Every response is spec 4.2's envelope. A bad or missing lobby key is AUTH_REQUIRED (401). The lobby key is never
 // logged.
 
@@ -148,6 +151,11 @@ function createInternalRouter({ env, match, config = () => ({ messages: {} }), s
     const card = await store.getPlayerCard(requireUserId(req.params.id));
     if (!card) fail('VALIDATION', { message: "That player doesn't exist.", status: 404 });
     sendOk(res, { user_id: Number(card.user_id), equipped_accolade_key: card.equipped_accolade_key });
+  }));
+
+  router.get('/users/:id/mutes', route(async (req, res) => {
+    const userId = requireUserId(req.params.id);
+    sendOk(res, { user_id: userId, muted_user_ids: await store.mutedUserIds(userId) });
   }));
 
   router.use((req, res, next) => next(new ApiError('VALIDATION', { message: "This request isn't supported.", status: 404 })));

@@ -7,7 +7,8 @@
 //   4. the routes     each locked route checks the session itself (requireSession), then its rate limits
 //   5. notFound, errors   everything that went wrong, as the envelope
 // /v1/match/join (M4) is here when a match registry is given. /v1/queue/:ticket always is: it serves the admission
-// queue (M6) and, with a registry, the lobby wait.
+// queue (M6) and, with a registry, the lobby wait. The friends routes (RJ 496) always are, over the social hub given
+// (social/hub.js; the brain's main() makes it, wired to the registry's presence), or one of their own.
 
 const express = require('express');
 const { fail } = require('../../contract/envelope');
@@ -24,6 +25,8 @@ const { registerMatchRoutes } = require('./match');
 const { registerQueueRoutes } = require('./queue');
 const { registerFeedbackRoutes } = require('./feedback');
 const { registerInviteRoutes, registerPublicInviteRoutes } = require('./invites');
+const { registerFriendRoutes } = require('./friends');
+const { createSocialHub } = require('../../social/hub');
 const { createAdmission } = require('../../admission/admission');
 
 const BODY_LIMIT = '64kb';
@@ -38,14 +41,23 @@ function rateLimited(r) {
 // its own, which is swept only when a test calls sweep(). feedbackStore: tests' stand-in for the feedback table;
 // accountStore: for the account reads and the delete behind /v1/me (RJ 473); credentialStore: for the revoke behind
 // /v1/session/revoke (RJ 506); inviteStore: for the invites table (RJ 458); payloadStore: for the payload ledger
-// behind /v1/me/payload/credit (RJ 587).
-function createV1Router({ env, remote, now = () => Date.now(), limiter = createRateLimiter({ now }), match = null, findUser, admission, feedbackStore, accountStore, credentialStore, inviteStore, payloadStore }) {
+// behind /v1/me/payload/credit (RJ 587); friendStore: for friendships and user_blocks (RJ 496, storage/friends.js).
+// social: the social hub (RJ 496); without one the router makes its own over friendStore and the registry's presence
+// (its sweep is not started: tests call sweep()).
+function createV1Router({ env, remote, now = () => Date.now(), limiter = createRateLimiter({ now }), match = null, findUser, admission, feedbackStore, accountStore, credentialStore, inviteStore, payloadStore, friendStore, social }) {
   if (!env.SESSION_KEY) throw new Error('/v1 needs SESSION_KEY');
   const config = () => remote.current();
   admission = admission || createAdmission({ env, config, now });
   const router = express.Router();
 
   const invites = inviteStore ? { invites: inviteStore } : {};
+  const friends = friendStore ? { friends: friendStore } : {};
+  const accounts = accountStore ? { accounts: accountStore } : {};
+  if (!social) {
+    const presenceOf = match && typeof match.presenceOf === 'function' ? match.presenceOf : undefined;
+    social = createSocialHub({ ...(friendStore ? { store: friendStore } : {}), now, presenceOf });
+    if (match && typeof match.onPresence === 'function') match.onPresence(social.presenceChanged);
+  }
   router.use(requestId());
   registerPublicInviteRoutes(router, { env, now, limiter, rateLimited, ...invites });
   router.use(clientHeaders({ serverEnv: env.ENV, config, now }));
@@ -57,10 +69,11 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   };
   registerSessionRoutes(router, { ...deps, ...(credentialStore ? { credentials: credentialStore } : {}) });
   registerAccountRoutes(router, deps);
-  registerMeRoutes(router, { ...deps, match, ...(accountStore ? { accounts: accountStore } : {}), ...(payloadStore ? { payload: payloadStore } : {}) });
+  registerMeRoutes(router, { ...deps, match, social, ...accounts, ...(payloadStore ? { payload: payloadStore } : {}) });
   registerUserRoutes(router, deps);
   registerInviteRoutes(router, { ...deps, ...invites });
-  if (match) registerMatchRoutes(router, { ...deps, match, ...(findUser ? { findUser } : {}), ...invites });
+  registerFriendRoutes(router, { ...deps, social, match, ...friends, ...accounts });
+  if (match) registerMatchRoutes(router, { ...deps, match, social, ...(findUser ? { findUser } : {}), ...invites, ...friends });
   registerQueueRoutes(router, { admission, match });
   registerFeedbackRoutes(router, { ...deps, ...(feedbackStore ? { store: feedbackStore } : {}) });
 

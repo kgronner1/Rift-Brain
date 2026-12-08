@@ -10,6 +10,7 @@ const { signSession, verify } = require('../src/auth/tokens');
 const { CODES } = require('../src/contract/codes');
 const { newInviteId, INVITE_ID_RE } = require('../src/storage/invites');
 const { SESSION_KEY, JOIN_KEY, FP_A, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
+const { fakeFriends } = require('./friends_fixture');
 
 const USERS = { 7: 'nova', 8: 'vega', 9: 'rigel', 10: 'deneb' };
 const JOIN_ORIGIN = 'https://join.riftjumpers.space';
@@ -55,8 +56,10 @@ async function start(t, { env = {}, flags = {}, users = { ...USERS }, registry =
   const now = () => m.clock.t;
   const invites = fakeInvites(users);
   const findUser = async (uid) => (users[uid] ? { user_id: uid, username: users[uid] } : null);
+  // RJ 496: join_user {invite} refuses across a block; nobody here has one unless a test sets it.
+  const friends = fakeFriends(Object.fromEntries(Object.entries(users).map(([k, v]) => [k, { username: v }])));
   const fullEnv = { ...ENV, SESSION_KEY, JOIN_URL_BASE: 'https://join.riftjumpers.space/dev', ...env };
-  const app = createPublicApp(null, { v1: { env: fullEnv, remote, now, match: m.reg, findUser, inviteStore: invites } });
+  const app = createPublicApp(null, { v1: { env: fullEnv, remote, now, match: m.reg, findUser, inviteStore: invites, friendStore: friends } });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -77,7 +80,7 @@ async function start(t, { env = {}, flags = {}, users = { ...USERS }, registry =
   };
   const mint = (uid = 7) => call('POST', '/v1/me/invites', { uid, body: {} });
   const join = (body, o = {}) => call('POST', '/v1/match/join', { ...o, body });
-  return { ...m, call, mint, join, lines, logger, invites, users, base };
+  return { ...m, call, mint, join, lines, logger, invites, users, base, friends };
 }
 
 function assertError(r, code, { message } = {}) {
@@ -231,6 +234,15 @@ test('join_user: VALIDATION (flag off, no invite), INVITE_INVALID (unknown, expi
     assertError(await s.join({ mode: 'join_user', invite: bad }, { uid: 8 }), 'INVITE_INVALID', { message: 'This invite has expired; ask for a new one.' });
   }
   assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 7 }), 'VALIDATION', { message: "That's your own invite." });
+  // RJ 496: a block either way makes the link look dead to the other (gap-fill); a mute does not.
+  await s.friends.setBlock(7, 8, 'block');
+  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'INVITE_INVALID', { message: 'This invite has expired; ask for a new one.' });
+  await s.friends.setBlock(7, 8, 'mute');
+  assert.equal((await s.join({ mode: 'join_user', invite: id }, { uid: 8 })).body.result, 'queued');
+  await s.friends.removeBlock(7, 8);
+  await s.friends.setBlock(8, 7, 'block');
+  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'INVITE_INVALID');
+  await s.friends.removeBlock(8, 7);
   s.advance(86400 * 1000);
   assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'INVITE_INVALID');
   assert.ok(INVITE_ID_RE.test(id));

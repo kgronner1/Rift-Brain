@@ -18,8 +18,8 @@
 // DELETE /v1/me: RATE_LIMITED (login_per_min_account, per account, in a bucket of its own), then AUTH_INVALID when the
 // account is gone; then, for an account with a login, VALIDATION (password missing, not a string or too long) and
 // AUTH_INVALID "That password isn't right." A guest (RJ 493) has no password: whatever is sent is ignored. Not a
-// multiplayer route; no admission. On ok the account's rows are gone (storage deleteUser) and the match registry drops
-// its reserved seats and waiting tickets. A player already seated in a match plays on; that match's results and
+// multiplayer route; no admission. On ok the account's rows are gone (storage deleteUser), the match registry drops
+// its reserved seats and waiting tickets, and the social hub (RJ 496) its invites, and wakes the held polls naming it. A player already seated in a match plays on; that match's results and
 // accolades for them are ignored (routes/internal).
 //
 // POST /v1/me/upgrade (RJ 493): a guest gets a login on the same row (same id, credentials, session and stats). The
@@ -49,7 +49,8 @@ const HAS_LOGIN = 'This account already has a login.';
 // their own.
 // match: the registry (match/registry.js), or null.
 // payload: { applyPayloadEntries } (storage/payloadLedger.js); tests pass their own.
-function registerMeRoutes(router, { requireSession, config, limiter, rateLimited, match = null, accounts = storage, payload = storage }) {
+// social: the social hub (RJ 496: a delete wakes the polls of the account's friends), or null.
+function registerMeRoutes(router, { requireSession, config, limiter, rateLimited, match = null, social = null, accounts = storage, payload = storage }) {
   const liveAccount = route(async (req, res, next) => {
     if (!(await accounts.userExists(req.session.uid))) fail('AUTH_INVALID');
     next();
@@ -101,6 +102,7 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
     // false: a delete of the same account at the same moment got there first. It is gone either way.
     if (await accounts.deleteUser(uid)) log.info(`[account] user ${uid} deleted`);
     if (match) await match.releasePlayer(uid);
+    if (social) social.userDeleted(uid);
     sendOk(res, {});
   }));
 

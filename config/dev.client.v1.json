@@ -19,9 +19,10 @@
     "session_restore_max_attempts": 6,
     "queue_poll_default_ms": 5000,
     "join_connect_timeout_ms": 3000,
-    "handshake_timeout_ms": 5000
+    "handshake_timeout_ms": 5000,
+    "social_wait_sec": 25
   },
-  "flags": { "multiplayer": true, "quickplay": true, "private_lobbies": true, "account_creation": true, "feedback": true, "guest_play": true, "invites": true },
+  "flags": { "multiplayer": true, "quickplay": true, "private_lobbies": true, "account_creation": true, "feedback": true, "guest_play": true, "invites": true, "friends": true },
   "links": { "store": { "android": "", "ios": "" }, "support": "" },
   "messages": {},
   "server": {

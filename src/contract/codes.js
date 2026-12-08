@@ -169,6 +169,43 @@ const CODES = Object.freeze({
     scope: 'request',
     action: { kind: 'dismiss' },
   },
+  // RJ 496 (friends; Wobble Planet specs/friends.md, 2.7). ACCOUNT_REQUIRED: a guest at a friends route (the client
+  // offers the guest upgrade, never the text alone).
+  ACCOUNT_REQUIRED: {
+    status: 403,
+    channels: ['http'],
+    message: 'Create an account to add friends.',
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // No such account by that name or id, or a guest (guests cannot be friended).
+  USER_NOT_FOUND: {
+    status: 404,
+    channels: ['http'],
+    message: "There's no pilot by that name.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // Either side at 100 friends, or the caller at 50 requests out.
+  FRIEND_LIMIT: {
+    status: 409,
+    channels: ['http'],
+    message: 'That friends list is full (100 friends).',
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // An in-app invite or join_user {friend} to someone who is not an accepted friend, or across a block.
+  NOT_FRIENDS: {
+    status: 403,
+    channels: ['http'],
+    message: 'You can only do that with a friend.',
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
   INTERNAL: {
     status: 500,
     channels: ['http'],

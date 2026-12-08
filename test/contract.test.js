@@ -28,6 +28,11 @@ const SPEC_4_3 = {
   // RJ 458, additive (Wobble Planet specs/invite-links.md, 2.3 and 2.6).
   INVITE_INVALID: ['never', 'request', 'dismiss'],
   FOLLOW_TIMEOUT: ['never', 'request', 'dismiss'],
+  // RJ 496, additive (Wobble Planet specs/friends.md, 2.7).
+  ACCOUNT_REQUIRED: ['never', 'request', 'dismiss'],
+  USER_NOT_FOUND: ['never', 'request', 'dismiss'],
+  FRIEND_LIMIT: ['never', 'request', 'dismiss'],
+  NOT_FRIENDS: ['never', 'request', 'dismiss'],
   HANDSHAKE_UNSUPPORTED: ['never', 'multiplayer', 'open_store'],
   WIRE_MISMATCH: ['never', 'multiplayer', 'open_store'], // dismiss when the client is newer
   JOIN_TOKEN_INVALID: ['never', 'request', 'retry'],
@@ -70,6 +75,18 @@ test('every entry is well formed: known vocabulary, a short message, a status fo
   }
   assert.deepEqual(CODES.LOBBY_FULL.channels, ['http', 'handshake']);
   assert.deepEqual(CODES.ENV_MISMATCH.channels, ['http', 'handshake']);
+});
+
+test('RJ 496: the four friends codes have spec 2.7\'s status and default text', () => {
+  const table = {
+    ACCOUNT_REQUIRED: [403, 'Create an account to add friends.'],
+    USER_NOT_FOUND: [404, "There's no pilot by that name."],
+    FRIEND_LIMIT: [409, 'That friends list is full (100 friends).'],
+    NOT_FRIENDS: [403, 'You can only do that with a friend.'],
+  };
+  for (const [code, [status, message]] of Object.entries(table)) {
+    assert.deepEqual([CODES[code].status, CODES[code].message, CODES[code].channels], [status, message, ['http']], code);
+  }
 });
 
 test('statuses: 429 and 503 carry Retry-After only with retry after (spec 4.2: the client reads it as retry.after)', () => {

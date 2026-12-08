@@ -23,6 +23,7 @@ const { createFeedbackForwarder } = require('./feedback/forwarder');
 const { createFeedbackSheetStore } = require('./storage/feedback');
 const { createGuestCull } = require('./guests/cull');
 const { createInviteSweep } = require('./invites/sweep');
+const { createSocialHub } = require('./social/hub');
 
 // Ensure fatal errors have a dedicated log file outside stdout/stderr.
 const fatalLogDir = path.join(__dirname, '..', 'logs');
@@ -152,10 +153,14 @@ async function main() {
   match.start();
   const admission = createAdmission({ env, config });
   admission.start();
-  await listen(createPublicApp(null, { v1: { env, remote, match, admission } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  // RJ 496: the social long-poll, presence and in-app invites, in memory; presence follows the registry's seats.
+  const social = createSocialHub({ presenceOf: match.presenceOf });
+  match.onPresence(social.presenceChanged);
+  social.start();
+  await listen(createPublicApp(null, { v1: { env, remote, match, admission, social } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
   startFeedbackForwarder(env, config);
   // RJ 493: idle guests, first after GUEST_CULL_FIRST_SEC, then every GUEST_CULL_EVERY_SEC.
-  createGuestCull({ config, match, firstMs: env.GUEST_CULL_FIRST_SEC * 1000, everyMs: env.GUEST_CULL_EVERY_SEC * 1000 }).start();
+  createGuestCull({ config, match, social, firstMs: env.GUEST_CULL_FIRST_SEC * 1000, everyMs: env.GUEST_CULL_EVERY_SEC * 1000 }).start();
   // RJ 458: expired invites, on the cull's cadence.
   createInviteSweep({ firstMs: env.GUEST_CULL_FIRST_SEC * 1000, everyMs: env.GUEST_CULL_EVERY_SEC * 1000 }).start();
   if (env.JOIN_URL_BASE) {
