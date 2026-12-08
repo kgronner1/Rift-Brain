@@ -101,8 +101,9 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
     }
     // false: a delete of the same account at the same moment got there first. It is gone either way.
     if (await accounts.deleteUser(uid)) log.info(`[account] user ${uid} deleted`);
-    if (match) await match.releasePlayer(uid);
+    // The hub first: its friends' held polls then read the database again before the seat's going could answer them.
     if (social) social.userDeleted(uid);
+    if (match) await match.releasePlayer(uid);
     sendOk(res, {});
   }));
 

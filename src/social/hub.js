@@ -73,7 +73,7 @@ function idsOf(rows) {
 function createSocialHub({
   store = friendStore, presenceOf = () => null, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
-  const held = new Map(); // uid -> {uid, since, rows, ids, resolve, timer, signal, onAbort}
+  const held = new Map(); // uid -> {uid, since, rows, ids, readGen, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
   const online = new Set(); // uids last reported online, so going offline is noticed
   const invites = new Map(); // `${from}>${to}` -> {id, from, fromName, to, createdAt, expiresAt}
@@ -131,13 +131,18 @@ function createSocialHub({
     return { version, poll_after_ms: pollAfterMs, ...rest };
   }
 
-  // socialRows(uid), read again while a change the hub heard of raced the read.
+  // socialRows(uid), read again while a change the hub heard of raced the read. g: the changes the rows include (gen).
   async function readRows(uid) {
     for (let i = 1; ; i++) {
       const g = gen.get(uid) || 0;
       const rows = await store.socialRows(uid);
-      if ((gen.get(uid) || 0) === g || i >= READ_TRIES) return rows;
+      if ((gen.get(uid) || 0) === g || i >= READ_TRIES) return { rows, g };
     }
+  }
+
+  // A database change came after this held poll's rows were read: a read is under way, and it answers.
+  function stale(entry) {
+    return (gen.get(entry.uid) || 0) !== entry.readGen;
   }
 
   // --- held polls --------------------------------------------------------------------------------------------------
@@ -163,22 +168,26 @@ function createSocialHub({
     entry.resolve(null);
   }
 
+  // Answers a held poll if its view moved. Not from rows a database change has overtaken: the read under way answers
+  // (a deleted friend's seat going would otherwise answer with the friend still listed, offline).
   function answerIfMoved(entry) {
-    if (held.get(entry.uid) !== entry) return;
+    if (held.get(entry.uid) !== entry || stale(entry)) return;
     if (buildView(entry.uid, entry.rows).version !== entry.since) answer(entry);
   }
 
   async function rereadHeld(entry) {
-    let rows;
+    let read;
     try {
-      rows = await readRows(entry.uid);
+      read = await readRows(entry.uid);
     } catch (e) {
       logger.error(`[social] reading user ${entry.uid}'s view failed: ${e.message}`);
       return;
     }
-    if (held.get(entry.uid) !== entry) return;
-    entry.rows = rows;
-    entry.ids = idsOf(rows);
+    // Gone, or a read of a later change finished first.
+    if (held.get(entry.uid) !== entry || read.g < entry.readGen) return;
+    entry.rows = read.rows;
+    entry.ids = idsOf(read.rows);
+    entry.readGen = read.g;
     answerIfMoved(entry);
   }
 
@@ -192,7 +201,7 @@ function createSocialHub({
     const older = held.get(uid);
     if (older) answer(older, SUPERSEDED_POLL_AFTER_MS);
 
-    const rows = await readRows(uid);
+    const { rows, g } = await readRows(uid);
     // A newer poll came while this one read: this is the older one now.
     if (seq.get(uid) !== mine) return answerBody(buildView(uid, rows), SUPERSEDED_POLL_AFTER_MS);
     if (signal && signal.aborted) {
@@ -206,13 +215,15 @@ function createSocialHub({
       return answerBody(view, since === view.version ? UNHELD_POLL_AFTER_MS : 0);
     }
     return new Promise((resolve) => {
-      const entry = { uid, since, rows, ids: idsOf(rows), resolve, timer: null, signal, onAbort: null };
+      const entry = { uid, since, rows, ids: idsOf(rows), readGen: g, resolve, timer: null, signal, onAbort: null };
       held.set(uid, entry);
       entry.timer = timers.set(() => answer(entry), wait * 1000);
       if (signal) {
         entry.onAbort = () => release(entry);
         signal.addEventListener('abort', entry.onAbort, { once: true });
       }
+      // Changes kept racing the read (READ_TRIES) before there was a held poll to read again: read again now.
+      if (stale(entry)) rereadHeld(entry);
     });
   }
 
