@@ -60,6 +60,8 @@ src/auth/               tokens (sign/verify, the lobby key) and device credentia
 src/routes/v1/          API v1 (RJ 465); /v1/match/join and /v1/queue's lobby kind (RJ 466); its admission kind (RJ 468)
 src/guests/cull.js      the hourly cull of idle guest accounts (RJ 493)
 src/invites/sweep.js    the hourly sweep of expired invites (RJ 458); src/storage/invites.js is the table
+src/social/hub.js       friends' long-poll, presence and in-app invites, in process memory (RJ 496);
+                        src/storage/friends.js is the friendships and user_blocks tables
 web/join/               the invite link site (RJ 458): its values, page, fonts and build; ops/join/publish.sh
                         publishes it to join.riftjumpers.space (infra/README.md, "The invite link site (RJ 458)")
 src/admission/          the admission queue in front of sign-in (RJ 468, spec M6), in process memory
@@ -539,6 +541,8 @@ A scrub, in one transaction, table by table:
 - **`user_credentials`:** every row deleted, each device's install id with it. Every device signed in must sign in
   again; a guest never signs in with a password, so a scrub leaves it no way back in, and the guest cull removes it.
 - **`invites`:** every row deleted (RJ 458): each is a live link anyone holding it can use to follow that account.
+- **`friendships` and `user_blocks`:** every row deleted (RJ 496): a social graph re-identifies the accounts in it,
+  and who muted or blocked whom is the most personal thing a player leaves.
 - **`feedback`:** every row deleted. A row holds its sender's username and install id, text a player typed (which
   can hold anything), and the device's details; dev needs no other environment's feedback, and with no rows the
   forwarder can never send a copied one to the sheet. In place, the scrub deletes dev's own feedback too: rows
@@ -641,10 +645,12 @@ contract is Wobble Planet `docs/backend-accounts.md`, "Account deletion (RJ 473)
   ignored. It is not a multiplayer route (the multiplayer floor and maintenance never block it) and has no admission.
   ok: `{}`.
 - **One transaction** (`deleteUser(uid, {db})`, `src/storage/users.js`; it runs outside a request too) deletes the
-  user's rows in `payload_ledger` (RJ 587), `invites`, `user_credentials` (every device), `user_player_card`,
+  user's rows in `user_blocks` and `friendships` (RJ 496: either side of a pair, by each user column),
+  `payload_ledger` (RJ 587), `invites`, `user_credentials` (every device), `user_player_card`,
   `user_accolades_time_earned`, `user_accolades`, `user_stats` (the leaderboard entries with it) and `users`, and anonymises the account's feedback, which is kept
-  (`anonymizeFeedbackForUser`; the sheet's Player cell follows). Then the match registry drops the uid's reserved seats
-  and waiting tickets; a player seated in a running match plays on. The username and email are free again.
+  (`anonymizeFeedbackForUser`; the sheet's Player cell follows). Then the social hub drops the account's in-app
+  invites and wakes its friends' polls, and the match registry drops the uid's reserved seats and waiting tickets; a
+  player seated in a running match plays on. The username and email are free again.
 - **The log** gets one line, `[account] user <id> deleted`: never the name, the email or the password.
 - **Nothing brings it back.** A session is stateless and lives up to an hour after the delete:
   `/v1/me/sp-stats/sync`, `/v1/me/accolades/sync`, `/v1/me/payload/credit` and `PUT /v1/me/player-card` check the
@@ -762,3 +768,79 @@ contract is Wobble Planet `specs/invite-links.md`, section 2 (additive to spec s
 followers), `test/invites_http.test.js` (the three routes over HTTP, no database), `test/invite_config.test.js` (the
 flag, the settings, the ids, the sweep), and `test/invites.db.test.js` (0007, mint, lookup, expiry, the sweeps, the
 cascade, the cull and a real join, with `RJ_TEST_DB`). `ops/db/test/scrub_snapshot.sh` holds the scrub's side.
+
+## Friends (RJ 496)
+
+Friends, presence, in-app invites, and per-player mutes and blocks. The contract is Wobble Planet `specs/friends.md`,
+section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/friends.js`, the long-poll and presence
+`src/social/hub.js`.
+
+- **Tables** (`migrations/0012_friends.sql`, utf8mb4, every user column users.user_id's own type, every foreign key
+  `ON DELETE CASCADE`): `friendships`, one row per pair (`user_lo < user_hi`, a CHECK holds it; `requester_id`;
+  `pending` or `accepted`; `accepted_at`), and `user_blocks`, one row per (who did it, the other), `mute` or `block`.
+  A decline, a removal and a block delete the pair's row; a new kind replaces the old.
+- **Routes** (🔒, none a multiplayer route): `POST /v1/friends/requests {username} | {user_id}` -> `{status: pending |
+  accepted}` (the two requests meet: accepted); `POST /v1/friends/requests/:user_id/accept` and `/decline`;
+  `DELETE /v1/friends/:user_id` (a friendship, or your own request); `POST /v1/friends/:user_id/invite` ->
+  `{invite: {id, expires_in}}`; `GET /v1/me/social?since=&wait=` (the long-poll); `POST /v1/blocks {user_id, kind}`,
+  `DELETE /v1/blocks/:user_id`, `GET /v1/me/blocks`. Every friends route checks, in order: the session;
+  `VALIDATION` "Friends are off right now." while `flags.friends` is false (`messages.FRIENDS_OFF.message` overrides
+  the text); the request's shape (`VALIDATION`); `AUTH_INVALID` for a gone account, `ACCOUNT_REQUIRED` for a guest;
+  the rate limit; the work. The three block routes skip the flag and take guests: a guest reads its mutes and blocks
+  from `GET /v1/me/blocks`, never polls.
+- **Refusals:** `USER_NOT_FOUND` (no such account, or a guest), `VALIDATION` "You can't add that player." for
+  yourself, already friends, already asked or a block either way (one text, so a block is not given away),
+  `FRIEND_LIMIT` (either side at 100 friends, or 50 requests out; checked under row locks on both users, so two
+  requests crossing make one pending and one accepted), `NOT_FRIENDS` (an invite or `join_user {friend}` to someone
+  not an accepted friend, or across a block). **Limits** (in memory, per account an hour): requests 30
+  (`friend-request-uid`), blocks 60 (`block-uid`), invites 60 (`friend-invite-uid`) and one a pair per 10 s
+  (`friend-invite-pair`), polls 360 (`social-poll-uid`; the spec's 120 would refuse a client holding polls as it
+  says, ~144 an hour with nothing happening), and accept, decline, unfriend and unblock 300 together
+  (`friend-write-uid`).
+- **A block** also ends the friendship and any request both ways, drops the in-app invites both ways, and drops every
+  follow ticket between the two (`registry.dropFollowsBetween`: its next poll is `QUEUE_TICKET_INVALID`, the blocked
+  player told nothing more). `join_user {invite}` across a block is `INVITE_INVALID`. A mute changes only the muter's
+  own view. Ending a friendship drops the pair's in-app invites and the follows `join_user {friend}` made between
+  them (a follow from an invite link stands, as the link does). A block or unfriend can land between a join's or an
+  invite's check and its act: `join_user` and `POST /v1/friends/:user_id/invite` look again once their ticket, seat
+  or invite exists, and take it back (`NOT_FRIENDS`, or `INVITE_INVALID` for a link); the block's write commits
+  before its route drops anything, so one side always sees the other. Both filter emotes: `GET /internal/v1/users/:id/mutes` -> `{user_id, muted_user_ids}`, every account with
+  a row either way, for the game server as each player takes a seat.
+- **The long-poll** (`GET /v1/me/social`): the view is `{version, poll_after_ms, friends: [{user_id, username,
+  presence}], incoming / outgoing: [{user_id, username, at}], blocked: [{user_id, username, kind}], invites: [{id,
+  from: {user_id, username}, expires_in}]}`; friends and blocked by username (any case) then id, requests oldest
+  first. `version` is this process's epoch and a hash of the view, opaque. No `since`, or one that is not the current
+  version: answered at once. The current version with `wait` > 0 (capped at 25 s): held until the view changes or
+  `wait` runs out. One held poll per account: a newer one answers the older at once with `poll_after_ms` 25000, and so
+  does `wait` 0 with the current version. A client that goes away mid-hold (the response's `close`) is released and
+  forgotten. An ok poll is not logged (the request log would be mostly polls); a refused one is.
+- **What wakes a poll:** a write by either account (the routes tell the hub after the database has it; a held poll
+  reads its rows again), a friend's presence changing, an invite arriving or expiring. Presence is `match` (a seat in
+  an `INGAME` or `POSTGAME` lobby) or `lobby` (a seat elsewhere; a reservation's lobby wins) from the match registry,
+  which tells the hub after every seat or state change (`onPresence`, a hook, not a timer); else `online` while the
+  account holds a poll or has polled in the last 40 s; else `offline`. A 5 s sweep notices accounts going offline and
+  invites expiring. All of it is in memory: a brain restart drops held polls and invites and changes every version.
+- **In-app invites:** one per (inviter, invitee), 60 s, a newer one replacing the older; ids are 12 characters of
+  base64url. `POST /v1/match/join {mode: "join_user", friend: <user_id>}` (exactly one of `invite` and `friend`, else
+  `VALIDATION`) goes where the friend is exactly as an invite link does (a seat, the lobby wait, a follow); a guest is
+  `ACCOUNT_REQUIRED`, `flags.invites` off does not refuse it, and it drops the friend's invite to the caller.
+- **An account's delete and the guest cull** take every row naming it in any user column (`USER_TABLES` lists each
+  table with its user columns; the foreign keys cascade too), and tell the hub, which drops its invites and wakes the
+  polls naming it. The dev scrub empties both tables (a social graph re-identifies; blocks are the most personal).
+- **Holding a poll through the box:** Node 20's listener (src/app.js sets no timeouts: `requestTimeout` 300 s,
+  `headersTimeout` 60 s, which a held poll's headers are long past, `keepAliveTimeout` 5 s between requests,
+  `timeout` 0) and Caddy's `reverse_proxy` (no response timeout by default; `site.caddy.tmpl` sets none) hold a request
+  as long as the brain does. Checked with caddy 2.11.7 and the box's site file in front of a Node 20 upstream: 35 s and
+  70 s holds answered 200 over HTTP/1.1 and HTTP/2, and a client gone after 5 s closed the upstream request at 5 s.
+- **Config:** `flags.friends` (default true; the brain's kill switch, blocks keep working) and
+  `tunables.social_wait_sec` (default 25, `[5, 25]` as the client's `RemoteConfigSchema.gd`) in both sources. Publish
+  them only after Wobble Planet's half has merged, since `publish.sh` runs the client's parser.
+- **Codes** (additive): `ACCOUNT_REQUIRED` (403), `USER_NOT_FOUND` (404), `FRIEND_LIMIT` (409), `NOT_FRIENDS` (403);
+  each retry never, scope request, action dismiss.
+
+**Tests.** `test/social_hub.test.js` (the hub with a fake clock: holding, waking, the cap, superseding, restarts,
+races, presence, invites), `test/friends_http.test.js` (every route over HTTP, no database: the checks in order, the
+limits, the poll held and released on a real socket, `join_user {friend}`'s outcomes, the internal mute list),
+`test/friends_registry.test.js` (presence from the registry, `dropFollowsBetween`), `test/friends_config.test.js`, and
+`test/friends.db.test.js` (0012, the pair rows, two requests meeting in parallel, the caps, blocks, the cascade, the
+cull, and the routes end to end, with `RJ_TEST_DB`). `ops/db/test/scrub_snapshot.sh` holds the scrub's side.

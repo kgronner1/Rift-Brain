@@ -18,9 +18,10 @@ const FIRST_MS = 5 * 60 * 1000;
 const EVERY_MS = 60 * 60 * 1000;
 const BATCH = 500;
 
-// config: () => the remote config view. match: the registry (holds(uid)), or null. store: {findIdleGuests,
+// config: () => the remote config view. match: the registry (holds(uid)), or null. social: the social hub (RJ 496:
+// userDeleted(uid), for the polls of anyone who had muted or blocked the guest), or null. store: {findIdleGuests,
 // deleteUser} (storage/users.js); tests pass their own.
-function createGuestCull({ config, match = null, store = storage, logger = log, firstMs = FIRST_MS, everyMs = EVERY_MS, batch = BATCH }) {
+function createGuestCull({ config, match = null, social = null, store = storage, logger = log, firstMs = FIRST_MS, everyMs = EVERY_MS, batch = BATCH }) {
   let firstTimer = null;
   let timer = null;
   let inFlight = null;
@@ -34,7 +35,10 @@ function createGuestCull({ config, match = null, store = storage, logger = log, 
         held++;
         continue;
       }
-      if (await store.deleteUser(uid, { idleGuestDays: days })) culled++;
+      if (await store.deleteUser(uid, { idleGuestDays: days })) {
+        culled++;
+        if (social) social.userDeleted(uid);
+      }
     }
     if (culled > 0) logger.info(`[guests] culled ${culled} idle guest(s)`);
     return { culled, held };

@@ -8,4 +8,5 @@ module.exports = {
   ...require('./feedback'),
   ...require('./invites'),
   ...require('./payloadLedger'),
+  ...require('./friends'),
 };

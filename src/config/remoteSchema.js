@@ -22,7 +22,11 @@ const ACTION_KINDS = ['dismiss', 'retry', 'open_url', 'open_store', 'login'];
 // invites (RJ 458): clients show PLAY WITH FRIENDS and mint links when true; when false the brain refuses the mint
 // (POST /v1/me/invites) and join_user too. The lookup (GET /v1/invites/:id) still answers, so a page already open
 // still names the inviter.
-const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites'];
+// friends (RJ 496): clients show the FRIENDS tab's friend parts, INVITE FRIENDS and the badge, and hold the social
+// long-poll, when true; when false the brain refuses every friends route but the block routes, the long-poll and
+// join_user {friend} (VALIDATION, messages.FRIENDS_OFF). Mutes and blocks keep working, and keep filtering emotes.
+const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites',
+  'friends'];
 // server.rate_limits: every key is per minute unless its name says otherwise; [lo, hi] for each.
 const RATE_LIMITS = Object.freeze({
   login_per_min_ip: [1, 100000],
@@ -52,6 +56,10 @@ const CLAMPS = Object.freeze({
   'tunables.queue_poll_default_ms': [1000, 120000],
   'tunables.join_connect_timeout_ms': [1000, 15000],
   'tunables.handshake_timeout_ms': [1000, 15000],
+  // RJ 496: the `wait` the client asks GET /v1/me/social for, seconds. The brain holds a poll at most 25 s whatever is
+  // asked; below 5 a held poll is barely held and every client polls near its floor. The client's
+  // RemoteConfigSchema.gd has the same [5, 25] (it clamps and counts a rejection, so a publish fails either way).
+  'tunables.social_wait_sec': [5, 25],
 });
 
 function isObject(v) {
@@ -231,9 +239,9 @@ function validateDocument(doc, { env, domain = DOMAIN } = {}) {
   if ('tunables' in doc && c.object('tunables', doc.tunables)) {
     const t = doc.tunables;
     c.keys('tunables', t, ['http_timeout_ms', 'config_fetch_timeout_ms', 'backoff', 'session_restore_max_attempts',
-      'queue_poll_default_ms', 'join_connect_timeout_ms', 'handshake_timeout_ms']);
+      'queue_poll_default_ms', 'join_connect_timeout_ms', 'handshake_timeout_ms', 'social_wait_sec']);
     for (const k of ['http_timeout_ms', 'config_fetch_timeout_ms', 'session_restore_max_attempts',
-      'queue_poll_default_ms', 'join_connect_timeout_ms', 'handshake_timeout_ms']) {
+      'queue_poll_default_ms', 'join_connect_timeout_ms', 'handshake_timeout_ms', 'social_wait_sec']) {
       if (k in t) c.clamped(`tunables.${k}`, t[k]);
     }
     if ('backoff' in t && c.object('tunables.backoff', t.backoff)) {
