@@ -22,6 +22,11 @@
 #                      never send a copied row to the sheet when there is none
 #   invites            every row deleted (RJ 458): each is a live link to an account, and a copied one would let
 #                      anyone holding it follow that account's dev twin
+#   friendships        every row deleted (RJ 496): who is friends with whom, and who asked whom, is a graph of real
+#                      people that user ids made anonymous do not hide (a graph is re-identified by its shape). Dev
+#                      needs none of it: its testers befriend each other there
+#   user_blocks        every row deleted (RJ 496): who muted or blocked whom is the most personal of it (a block is
+#                      often a report of harassment), for the same reason
 #   payload_ledger     kept (RJ 587): each row is a payload change (numbers and a time) with its source and an entry
 #                      id the game made (run:<random>, accolade:<key>, carry, legacy:<random>), nothing a player
 #                      typed. Emptying it would leave dev's balances no longer the ledger's sum, and let a carry pay twice
@@ -54,7 +59,7 @@ DEV_HASH='$2b$10$HSHyJmHlrYq1975Uw.uPwegf10x2dJ2M7oJ.HArYmWSr2DcT90KHq'
 # Every table a Rift-Brain database holds (migrations/ makes them, and src/migrate.js makes schema_migrations), by
 # what the scrub does to it. A new table goes in one of the lists, with the header above saying why; a new users
 # column goes in USERS_COLUMNS once the users step scrubs it, or needs no scrub.
-EMPTY_TABLES="user_credentials feedback invites"
+EMPTY_TABLES="user_credentials feedback invites friendships user_blocks"
 KEEP_TABLES="user_stats user_accolades user_accolades_time_earned user_player_card payload_ledger schema_migrations"
 USERS_COLUMNS="user_id username email password access_token is_guest last_login created_date"
 # The only columns of a kept table that may hold anything but a number or a time.
@@ -201,6 +206,10 @@ has_column "$TARGET" users access_token \
   && TOKENS="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.users WHERE access_token IS NOT NULL")"
 INVITES=0
 has_table "$TARGET" invites && INVITES="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.invites")"
+FRIENDSHIPS=0
+has_table "$TARGET" friendships && FRIENDSHIPS="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.friendships")"
+BLOCKS=0
+has_table "$TARGET" user_blocks && BLOCKS="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.user_blocks")"
 FEEDBACK=0
 UNSENT=0
 ANON_PENDING=0
@@ -209,7 +218,7 @@ if has_table "$TARGET" feedback; then
   UNSENT="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.feedback WHERE sheet_state = 'pending'")"
   ANON_PENDING="$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.feedback WHERE sheet_state = 'anon_pending'")"
 fi
-say "$USERS users, $DIRTY not yet scrubbed; $CREDS device credentials; $TOKENS legacy access tokens; $FEEDBACK feedback entries; $INVITES invites"
+say "$USERS users, $DIRTY not yet scrubbed; $CREDS device credentials; $TOKENS legacy access tokens; $FEEDBACK feedback entries; $INVITES invites; $FRIENDSHIPS friendships; $BLOCKS mutes and blocks"
 KEPT=""
 for t in $KEEP_TABLES; do
   if has_table "$TARGET" "$t"; then KEPT="$KEPT${KEPT:+, }$t"; fi
@@ -225,7 +234,7 @@ names an account deleted since, until $TARGET's forwarder rewrites their Player 
 fi
 
 if [ "$APPLY" = 0 ]; then
-  plan "rewrite email, username and password of $DIRTY users; delete $CREDS credentials; clear $TOKENS access tokens; delete $FEEDBACK feedback entries; delete $INVITES invites"
+  plan "rewrite email, username and password of $DIRTY users; delete $CREDS credentials; clear $TOKENS access tokens; delete $FEEDBACK feedback entries; delete $INVITES invites; delete $FRIENDSHIPS friendships; delete $BLOCKS mutes and blocks"
   say "done (plan only)"
   exit 0
 fi
@@ -259,6 +268,6 @@ if has_column "$TARGET" users access_token; then
   [ "$(admin_sql "SELECT COUNT(*) FROM \`$TARGET\`.users WHERE access_token IS NOT NULL")" = 0 ] || die "access tokens remain"
 fi
 FINISHED=1
-say "PASS $USERS users scrubbed; no credentials, feedback, invites or access tokens left"
+say "PASS $USERS users scrubbed; no credentials, feedback, invites, friendships, mutes, blocks or access tokens left"
 say "every account in $TARGET now signs in as user<id> (or user<id>@example.invalid) with the password: $DEV_PASSWORD"
 say "done (applied)"

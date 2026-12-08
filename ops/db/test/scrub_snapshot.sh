@@ -2,7 +2,7 @@
 # Grades ops/db/scrub_snapshot.sh table by table (RJ 511) against MariaDB 10.11 in Docker. rift_brain_dev is built by
 # the brain's own migrate and given what a player leaves in every table: two real accounts, a guest, a device
 # credential each, a signed-in and an anonymous feedback entry, two invites (RJ 458), stats, accolades, a player
-# card and payload ledger rows (RJ 587). Graded:
+# card, payload ledger rows (RJ 587), two friendships and a mute and a block (RJ 496). Graded:
 #   - a sweep of every string column of every table finds each of those player details before any scrub (the
 #     sweep's positive control), and none after one
 #   - a copy into a new database is scrubbed, every kept table equal to dev's, and dev is untouched
@@ -100,6 +100,11 @@ INSERT INTO payload_ledger (user_id, ref, source, amount, balance_after) VALUES
 INSERT INTO invites (id, user_id, created_at, expires_at) VALUES
   ('zqinvite23', 1, '2026-10-19 10:00:00.000', '2099-01-01 00:00:00.000'),
   ('zqguest234', 4, '2026-10-19 10:00:00.000', '2026-10-20 10:00:00.000');
+INSERT INTO friendships (user_lo, user_hi, requester_id, status, created_at, accepted_at) VALUES
+  (1, 2, 2, 'accepted', '2026-10-19 10:00:00.000', '2026-10-19 10:05:00.000'),
+  (1, 3, 1, 'pending', '2026-10-19 11:00:00.000', NULL);
+INSERT INTO user_blocks (user_id, other_id, kind, created_at) VALUES
+  (2, 4, 'mute', '2026-10-19 12:00:00.000'), (3, 2, 'block', '2026-10-19 12:00:00.000');
 INSERT INTO feedback (id, received_at, written_at, user_id, username, install_id, build, platform, env, tags, message,
                       context, sheet_state, sheet_sent_at) VALUES
   ('11111111-1111-4111-8111-111111111111', '2026-10-19 10:00:00.000', '2026-10-19T03:00:00-07:00', 1, 'zqannmarie',
@@ -189,18 +194,18 @@ pass "a copy that fails part way is dropped: its scrub failing (a trigger), or i
 # --- a scrubbed copy ----------------------------------------------------------------------------------------------
 [ "$(db_sum rift_brain_dev)" = "$DEV_SUM" ] || fail "rift_brain_dev changed before the copy"
 scrub dev rj_scrub_snap --apply >"$WORK/snap.log" 2>&1 || { cat "$WORK/snap.log"; fail "copy and scrub"; }
-grep -q '4 users, 4 not yet scrubbed; 2 device credentials; 0 legacy access tokens; 3 feedback entries; 2 invites' "$WORK/snap.log" \
+grep -q '4 users, 4 not yet scrubbed; 2 device credentials; 0 legacy access tokens; 3 feedback entries; 2 invites; 2 friendships; 2 mutes and blocks' "$WORK/snap.log" \
   || { cat "$WORK/snap.log"; fail "the copy's counts"; }
 grep -q 'anon_pending\|WARNING' "$WORK/snap.log" && { cat "$WORK/snap.log"; fail "a copy's feedback is not this run's to keep: no refusal, no warning"; }
 [ -z "$(leaks rj_scrub_snap)" ] || fail "the copy still holds player details in: $(leaks rj_scrub_snap | tr '\n' ' ')"
-[ "$(sql -e 'SELECT (SELECT COUNT(*) FROM rj_scrub_snap.feedback) + (SELECT COUNT(*) FROM rj_scrub_snap.user_credentials) + (SELECT COUNT(*) FROM rj_scrub_snap.invites)')" = 0 ] \
-  || fail "the copy's feedback, user_credentials or invites is not empty"
+[ "$(sql -e 'SELECT (SELECT COUNT(*) FROM rj_scrub_snap.feedback) + (SELECT COUNT(*) FROM rj_scrub_snap.user_credentials) + (SELECT COUNT(*) FROM rj_scrub_snap.invites) + (SELECT COUNT(*) FROM rj_scrub_snap.friendships) + (SELECT COUNT(*) FROM rj_scrub_snap.user_blocks)')" = 0 ] \
+  || fail "the copy's feedback, user_credentials, invites, friendships or user_blocks is not empty"
 [ "$(sql -e "SELECT COUNT(*) FROM rj_scrub_snap.users WHERE username = CONCAT('user', user_id) AND email = CONCAT('user', user_id, '@example.invalid')")" = 4 ] \
   || fail "the copy's users: $(sql -e 'SELECT user_id, username, email FROM rj_scrub_snap.users')"
 [ "$(kept_sum rj_scrub_snap)" = "$(kept_sum rift_brain_dev)" ] || fail "the copy's kept tables differ from dev's"
 [ "$(sql -e 'SELECT COUNT(*) FROM rj_scrub_snap.payload_ledger')" = 3 ] || fail "the copy's payload_ledger lost rows"
 [ "$(db_sum rift_brain_dev)" = "$DEV_SUM" ] || fail "copying changed rift_brain_dev"
-pass "dev -> a new database: no player detail in any column, feedback, credentials and invites empty, kept tables as dev's; dev untouched"
+pass "dev -> a new database: no player detail in any column, feedback, credentials, invites, friendships and blocks empty, kept tables as dev's; dev untouched"
 
 # --- in place -----------------------------------------------------------------------------------------------------
 for flag in "" --apply; do
@@ -217,22 +222,22 @@ DEV_SUM="$(db_sum rift_brain_dev)"
 KEPT_BEFORE="$(kept_sum rift_brain_dev)"
 scrub dev rift_brain_dev >"$WORK/plan.log" 2>&1 || { cat "$WORK/plan.log"; fail "in-place PLAN"; }
 grep -q 'WARNING: 1 feedback entries are not on the sheet yet (pending)' "$WORK/plan.log" || { cat "$WORK/plan.log"; fail "no pending warning"; }
-grep -q 'PLAN: rewrite email, username and password of 4 users; delete 2 credentials; clear 0 access tokens; delete 3 feedback entries; delete 2 invites' "$WORK/plan.log" \
+grep -q 'PLAN: rewrite email, username and password of 4 users; delete 2 credentials; clear 0 access tokens; delete 3 feedback entries; delete 2 invites; delete 2 friendships; delete 2 mutes and blocks' "$WORK/plan.log" \
   || { cat "$WORK/plan.log"; fail "the PLAN line"; }
 grep -q "kept as they are (no personal data): ${KEPT// /, }" "$WORK/plan.log" || { cat "$WORK/plan.log"; fail "the kept tables line"; }
 [ "$(db_sum rift_brain_dev)" = "$DEV_SUM" ] || fail "the PLAN changed rift_brain_dev"
-pass "in-place PLAN: names 4 users, 2 credentials, 3 feedback entries, 2 invites and the 6 kept tables, warns of the 1 unsent, changes nothing"
+pass "in-place PLAN: names 4 users, 2 credentials, 3 feedback entries, 2 invites, 2 friendships, 2 mutes and blocks and the 6 kept tables, warns of the 1 unsent, changes nothing"
 
 scrub dev rift_brain_dev --apply >"$WORK/apply.log" 2>&1 || { cat "$WORK/apply.log"; fail "in-place --apply"; }
 [ -z "$(leaks rift_brain_dev)" ] || fail "dev still holds player details in: $(leaks rift_brain_dev | tr '\n' ' ')"
-[ "$(sql -e 'SELECT (SELECT COUNT(*) FROM rift_brain_dev.feedback) + (SELECT COUNT(*) FROM rift_brain_dev.user_credentials) + (SELECT COUNT(*) FROM rift_brain_dev.invites)')" = 0 ] \
-  || fail "dev's feedback, user_credentials or invites is not empty"
+[ "$(sql -e 'SELECT (SELECT COUNT(*) FROM rift_brain_dev.feedback) + (SELECT COUNT(*) FROM rift_brain_dev.user_credentials) + (SELECT COUNT(*) FROM rift_brain_dev.invites) + (SELECT COUNT(*) FROM rift_brain_dev.friendships) + (SELECT COUNT(*) FROM rift_brain_dev.user_blocks)')" = 0 ] \
+  || fail "dev's feedback, user_credentials, invites, friendships or user_blocks is not empty"
 [ "$(kept_sum rift_brain_dev)" = "$KEPT_BEFORE" ] || fail "the scrub changed a kept table"
-pass "in place: no player detail in any column of any table; feedback, credentials and invites empty; the 6 kept tables unchanged"
+pass "in place: no player detail in any column of any table; feedback, credentials, invites, friendships and blocks empty; the 6 kept tables unchanged"
 
 SCRUBBED_SUM="$(db_sum rift_brain_dev)"
 scrub dev rift_brain_dev --apply >"$WORK/again.log" 2>&1 || { cat "$WORK/again.log"; fail "re-run"; }
-grep -q '4 users, 0 not yet scrubbed; 0 device credentials; 0 legacy access tokens; 0 feedback entries; 0 invites' "$WORK/again.log" \
+grep -q '4 users, 0 not yet scrubbed; 0 device credentials; 0 legacy access tokens; 0 feedback entries; 0 invites; 0 friendships; 0 mutes and blocks' "$WORK/again.log" \
   || { cat "$WORK/again.log"; fail "the re-run found work"; }
 [ "$(db_sum rift_brain_dev)" = "$SCRUBBED_SUM" ] || fail "a re-run changed dev"
 pass "a re-run finds nothing to do and changes nothing"
