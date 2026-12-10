@@ -21,14 +21,14 @@
     }
   },
   "ios": {
-    "team_id": null,
+    "team_id": "9UYRSB9H5F",
     "alpha": {
-      "bundle_id": null
+      "bundle_id": "com.riftjumpers.game"
     },
     "dev": {
       "bundle_id": null
     },
-    "testflight_url": null
+    "testflight_url": "https://testflight.apple.com/join/8GbuG4dA"
   },
   "testers_group_url": "https://groups.google.com/g/rift-jumpers-alpha",
   "play_testing_url": "https://play.google.com/apps/testing/com.riftjumpers.game",
