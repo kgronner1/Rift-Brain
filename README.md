@@ -831,7 +831,9 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
   is none); `access` the lobby's join policy (the heartbeat's `join_policy` in a private lobby: absent `friends`, a
   value not known `invite_only`; a Quickplay lobby always `friends`); `invited` the viewer's own, whether anyone seated
   holds a live invite to them. The lobby's seated members never leave the registry. A change to any of it notifies
-  presence for everyone seated, so their friends' views move. **INVITE ONLY:** `join_user {friend}` into a private
+  presence for everyone seated, so their friends' views move. A player two servers both list (the one they left has
+  not seen them go yet) is in the seat they took last, for their friends' view and for a JOIN on them
+  (`seatLobbies()`). **INVITE ONLY:** `join_user {friend}` into a private
   `invite_only` lobby is `LOBBY_INVITE_ONLY` unless someone seated there invited the joiner (`invitedBy`, read off the
   hub as they join and kept on the ticket); a follow or a lobby wait about to seat them there fails the same way. A
   link, a code and Quickplay are never refused by it. `[match] lobby <id> plays <mode> <arena>` and

@@ -99,6 +99,33 @@ test('lobbyOf: kind, state, mode, arena, players, bots, access and members, as o
   assert.equal('mode' in m.reg.lobbyOf(q.uid), false, 'an older server names no mode: none shown');
 });
 
+test('a player seated in two lobbies (the old server has not yet dropped them) is in the one they took last, for presence and to follow', async () => {
+  const m = makeRegistry();
+  const mover = player();
+  const q = await m.reg.join(mover);
+  const qp = [...m.reg.lobbies.values()].find((l) => !l.privateCode);
+  await m.reg.heartbeat(qp.id, { ...beat(qp, 'PREGAME'), mode: 'time' });
+  assert.equal(m.reg.poll(q.queued.ticket, mover.install).result, 'ok');
+  m.reg.playerJoined(qp.id, { user_id: mover.uid, seat: [...qp.seats].find(([, s]) => s.uid === mover.uid)[0] });
+  assert.equal(m.reg.lobbyOf(mover.uid).ref, qp.ref);
+
+  const { host, lobby } = await privateLobby(m, 'friends');
+  const moved = { ...friendOf(host), uid: mover.uid, uname: mover.uname, install: mover.install };
+  assert.equal((await m.reg.join(moved)).result, 'ok');
+  m.reg.playerJoined(lobby.id, { user_id: mover.uid, seat: [...lobby.seats].find(([, s]) => s.uid === mover.uid)[0] });
+  await m.reg.heartbeat(qp.id, { ...beat(qp, 'PREGAME'), mode: 'time' });
+  assert.equal([...qp.seats.values()].filter((s) => s.uid === mover.uid).length, 1, 'the old server still lists them');
+  assert.equal(m.reg.lobbyOf(mover.uid).ref, lobby.ref, 'their friends see the lobby they moved to');
+  assert.equal(m.reg.presenceOf(mover.uid), 'lobby');
+
+  const follower = friendOf(mover);
+  assert.equal((await m.reg.join(follower)).result, 'ok');
+  assert.ok([...lobby.seats.values()].some((s) => s.uid === follower.uid), 'a JOIN on them goes where they are now');
+
+  await m.reg.heartbeat(qp.id, { ...beat(qp, 'PREGAME', { players: [] }), mode: 'time' });
+  assert.equal(m.reg.lobbyOf(mover.uid).ref, lobby.ref);
+});
+
 test('INVITE ONLY: join_user {friend} is LOBBY_INVITE_ONLY unless someone seated there invited the joiner; a link and a code are not refused', async () => {
   const m = makeRegistry();
   const { host, lobby } = await privateLobby(m, 'invite_only');

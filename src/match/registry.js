@@ -174,6 +174,8 @@ function createMatchRegistry({
   // hears of a change.
   let presence = new Map();
   const presenceListeners = [];
+  // Counts seats taken, so that of two seats a player holds (an old server that has not yet dropped them) the newer wins.
+  let seatsTaken = 0;
 
   // Serialises everything that awaits (spawns, process listing) so two joins never take the same port. Whatever ran
   // may have moved a seat: presence is compared afterwards.
@@ -198,26 +200,15 @@ function createMatchRegistry({
     return v;
   }
 
-  // uid -> {where, lobby, sig}: a player holding a seat is in their reservation's lobby if they hold one (seatLobby()).
+  // uid -> {where, lobby, sig}: a player holding a seat is in the lobby seatLobby() names.
   function computePresence() {
     const out = new Map();
-    const reserved = new Set();
     const views = new Map();
-    const place = (uid, l) => {
+    for (const [uid, l] of seatLobbies()) {
       if (!views.has(l.id)) views.set(l.id, lobbyView(l));
       const lobby = views.get(l.id);
       const where = l.state === 'INGAME' || l.state === 'POSTGAME' ? 'match' : 'lobby';
       out.set(uid, { where, lobby, sig: `${where}|${JSON.stringify(lobby)}` });
-    };
-    for (const l of lobbies.values()) {
-      for (const s of l.seats.values()) {
-        if (s.status === 'reserved') {
-          if (!reserved.has(s.uid)) place(s.uid, l);
-          reserved.add(s.uid);
-        } else if (!reserved.has(s.uid) && !out.has(s.uid)) {
-          place(s.uid, l);
-        }
-      }
     }
     return out;
   }
@@ -266,17 +257,29 @@ function createMatchRegistry({
     return (lobby.state === 'INGAME' || lobby.state === 'POSTGAME') && lobby.admitsSpectators;
   }
 
-  // The lobby where user <uid> holds a seat: their reservation if they hold one, else a seat they took, else null.
-  function seatLobby(uid) {
-    let seated = null;
+  // uid -> the lobby where that player is: their reservation if they hold one, else the seat they took last (RJ 602: a
+  // server that has not yet seen a player leave still lists them, and the lobby they moved to is the one their friends
+  // see and follow).
+  function seatLobbies() {
+    const best = new Map();
+    const rank = (s) => (s.status === 'reserved' ? Infinity : s.takenAt || 0);
     for (const l of lobbies.values()) {
       for (const s of l.seats.values()) {
-        if (s.uid !== uid) continue;
-        if (s.status === 'reserved') return l;
-        if (!seated) seated = l;
+        const held = best.get(s.uid);
+        if (!held || rank(s) > held.rank) best.set(s.uid, { l, rank: rank(s) });
       }
     }
-    return seated;
+    return new Map([...best].map(([uid, { l }]) => [uid, l]));
+  }
+
+  // The lobby where user <uid> is (seatLobbies()), or null.
+  function seatLobby(uid) {
+    return seatLobbies().get(uid) || null;
+  }
+
+  function takeSeat(s) {
+    if (s.status !== 'seated') s.takenAt = ++seatsTaken;
+    s.status = 'seated';
   }
 
   function reserve(lobby, { uid, uname }, holdMs) {
@@ -881,10 +884,10 @@ function createMatchRegistry({
     for (const [seat, uid] of listed) {
       const s = lobby.seats.get(seat);
       if (s && s.uid === uid) {
-        s.status = 'seated';
+        takeSeat(s);
         lobby.everSeated.add(uid);
       } else if (!s && lobby.adopted) {
-        lobby.seats.set(seat, { uid, uname: '', status: 'seated', expiresAt: Infinity });
+        lobby.seats.set(seat, { uid, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken });
         lobby.everSeated.add(uid);
       } else {
         logger.warn(`[match] lobby ${lobby.id} reports user ${uid} in seat ${seat}, which is not theirs; ignored`);
@@ -951,10 +954,10 @@ function createMatchRegistry({
     if (error) return error;
     const s = lobby.seats.get(b.seat);
     if (s && s.uid === b.user_id) {
-      s.status = 'seated';
+      takeSeat(s);
       s.expiresAt = Infinity;
     } else if (!s && lobby.adopted) {
-      lobby.seats.set(b.seat, { uid: b.user_id, uname: '', status: 'seated', expiresAt: Infinity });
+      lobby.seats.set(b.seat, { uid: b.user_id, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken });
     } else {
       logger.warn(`[match] lobby ${lobbyId}: user ${b.user_id} joined seat ${b.seat}, which is not theirs`);
       return err('VALIDATION', { message: "That seat isn't this player's.", status: 409 });
