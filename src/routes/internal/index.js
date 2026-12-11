@@ -4,7 +4,10 @@
 // is derived, a restarted brain verifies a lobby it no longer remembers, and the heartbeat adopts it.
 //
 //   POST /internal/v1/lobby/heartbeat      {port, wire, fp, state, players:[{user_id,seat}], bots, private_code, pid,
-//                                           admits_spectators}   the last optional (RJ 539; absent: false)
+//                                           admits_spectators, mode, arena, join_policy}   admits_spectators optional
+//                                           (RJ 539; absent: false); mode, arena and join_policy optional (RJ 602:
+//                                           what a player's friends see of the lobby, and who of them may join --
+//                                           absent, none and `friends`)
 //   POST /internal/v1/lobby/player-joined  {user_id, seat}
 //   POST /internal/v1/lobby/player-left    {user_id, seat}
 //   POST /internal/v1/match/results        [{user_id, stats, mode}, ...]   only users who took a seat in this lobby; mode
