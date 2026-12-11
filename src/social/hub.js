@@ -26,6 +26,9 @@
 // - In-app invites: one per (inviter, invitee), INVITE_TTL_MS (60 s, gap-fill); a newer one replaces the older. A
 //   block, the end of a friendship (gap-fill: an invite from someone no longer a friend could not be followed anyway),
 //   an account's delete, and the invitee joining the inviter (join_user {friend}) drop them.
+// - Friends' lobbies (RJ 602, spec 2.8): a friend in a lobby or a match carries `lobby`, the match registry's
+//   lobbyOf() without its members, and `invited`: whether a player seated there has a live invite out to the viewer
+//   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
 // Every clock is `now()`, and every timer goes through `timers`, so tests drive both.
 
 const crypto = require('crypto');
@@ -69,9 +72,11 @@ function idsOf(rows) {
   return ids;
 }
 
-// store: {socialRows(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null (the match registry's).
+// store: {socialRows(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
+// seat's lobby with its `members` | null (RJ 602); both the match registry's.
 function createSocialHub({
-  store = friendStore, presenceOf = () => null, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
+  store = friendStore, presenceOf = () => null, lobbyOf = () => null, now = () => Date.now(), logger = log,
+  epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
   const held = new Map(); // uid -> {uid, since, rows, ids, readGen, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
@@ -109,10 +114,23 @@ function createSocialHub({
     return out.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   }
 
+  // RJ 602: friend <f>'s entry in a view of user <uid>'s; `inviters` the uids with a live invite out to <uid>.
+  function friendEntry(f, inviters) {
+    const p = presence(f.user_id);
+    const entry = { user_id: f.user_id, username: f.username, presence: p };
+    const l = p === 'lobby' || p === 'match' ? lobbyOf(f.user_id) : null;
+    if (l) {
+      const { members, ...shown } = l;
+      entry.lobby = { ...shown, invited: (members || []).some((m) => inviters.has(m)) };
+    }
+    return entry;
+  }
+
   function buildView(uid, rows) {
     const t = now();
-    const friends = rows.friends.map((f) => ({ user_id: f.user_id, username: f.username, presence: presence(f.user_id) }));
     const inv = invitesTo(uid);
+    const inviters = new Set(inv.map((i) => i.from));
+    const friends = rows.friends.map((f) => friendEntry(f, inviters));
     const hashed = JSON.stringify([friends, rows.incoming, rows.outgoing, rows.blocked, inv.map((i) => [i.id, i.from, i.fromName])]);
     return {
       version: `${epoch}.${crypto.createHash('sha256').update(hashed).digest('base64url').slice(0, 22)}`,
@@ -263,6 +281,11 @@ function createSocialHub({
     return { id: inv.id, expires_in: INVITE_TTL_MS / 1000 };
   }
 
+  // RJ 602: who has a live invite out to <uid>, the uids (what lets them into an INVITE ONLY lobby).
+  function invitersOf(uid) {
+    return invitesTo(uid).map((i) => i.from);
+  }
+
   // Drops <from>'s invite to <to>, if any (the invitee joined the inviter).
   function dropInvite(from, to) {
     if (invites.delete(`${from}>${to}`)) wakeInvitee(to);
@@ -322,7 +345,7 @@ function createSocialHub({
   }
 
   return {
-    poll, changed, presenceChanged, invite, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait,
+    poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait,
     epoch,
     start() {
       if (!sweepTimer) {

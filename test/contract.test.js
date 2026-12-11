@@ -33,6 +33,8 @@ const SPEC_4_3 = {
   USER_NOT_FOUND: ['never', 'request', 'dismiss'],
   FRIEND_LIMIT: ['never', 'request', 'dismiss'],
   NOT_FRIENDS: ['never', 'request', 'dismiss'],
+  // RJ 602, additive (Wobble Planet specs/friends.md, 2.8).
+  LOBBY_INVITE_ONLY: ['never', 'request', 'dismiss'],
   HANDSHAKE_UNSUPPORTED: ['never', 'multiplayer', 'open_store'],
   WIRE_MISMATCH: ['never', 'multiplayer', 'open_store'], // dismiss when the client is newer
   JOIN_TOKEN_INVALID: ['never', 'request', 'retry'],
@@ -87,6 +89,11 @@ test('RJ 496: the four friends codes have spec 2.7\'s status and default text', 
   for (const [code, [status, message]] of Object.entries(table)) {
     assert.deepEqual([CODES[code].status, CODES[code].message, CODES[code].channels], [status, message, ['http']], code);
   }
+});
+
+test('RJ 602: LOBBY_INVITE_ONLY has spec 2.8\'s status and default text', () => {
+  const e = CODES.LOBBY_INVITE_ONLY;
+  assert.deepEqual([e.status, e.message, e.channels], [403, 'That lobby is invite only. Ask a friend in it to invite you.', ['http']]);
 });
 
 test('statuses: 429 and 503 carry Retry-After only with retry after (spec 4.2: the client reads it as retry.after)', () => {

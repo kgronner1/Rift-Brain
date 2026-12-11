@@ -206,6 +206,15 @@ const CODES = Object.freeze({
     scope: 'request',
     action: { kind: 'dismiss' },
   },
+  // RJ 602: join_user {friend} into a private lobby its host made INVITE ONLY, with no live invite from a player there.
+  LOBBY_INVITE_ONLY: {
+    status: 403,
+    channels: ['http'],
+    message: 'That lobby is invite only. Ask a friend in it to invite you.',
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
   INTERNAL: {
     status: 500,
     channels: ['http'],

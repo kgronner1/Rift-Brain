@@ -23,7 +23,7 @@ function heard(m) {
   return calls;
 }
 
-test('presence: a reserved or taken seat is lobby in PREGAME, INGAME and POSTGAME are match; each change heard once, after it', async () => {
+test('presence: a reserved or taken seat is lobby in PREGAME, INGAME and POSTGAME are match; each change heard once, after it (RJ 602: a lobby\'s change too)', async () => {
   const m = makeRegistry();
   const calls = heard(m);
   const a = player();
@@ -46,7 +46,7 @@ test('presence: a reserved or taken seat is lobby in PREGAME, INGAME and POSTGAM
   assert.deepEqual(calls, [[a.uid]], 'reserved -> seated in the same lobby changes nothing');
   const rb = await m.reg.join(b);
   assert.equal(rb.result, 'ok');
-  assert.deepEqual(calls, [[a.uid], [b.uid]]);
+  assert.deepEqual(calls, [[a.uid], [a.uid, b.uid]], "RJ 602: b's seat changes a's lobby (players 2) too");
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
   assert.equal(calls.length, 2, 'a heartbeat that changes nothing is not heard');
 
@@ -55,14 +55,17 @@ test('presence: a reserved or taken seat is lobby in PREGAME, INGAME and POSTGAM
   assert.equal(m.reg.presenceOf(b.uid), 'match', 'a reserved seat in a running match');
   assert.deepEqual(calls[2], [a.uid, b.uid]);
   await m.reg.heartbeat(lobby.id, beat(lobby, 'POSTGAME', { players: [{ user_id: a.uid, seat: t.seat }] }));
-  assert.equal(calls.length, 3, 'POSTGAME is still match');
+  assert.equal(m.reg.presenceOf(a.uid), 'match', 'POSTGAME is still match');
+  assert.deepEqual(calls[3], [a.uid, b.uid], "RJ 602: the lobby's state, postmatch, is heard");
+  await m.reg.heartbeat(lobby.id, beat(lobby, 'POSTGAME', { players: [{ user_id: a.uid, seat: t.seat }] }));
+  assert.equal(calls.length, 4, 'the same again is not');
 
   assert.equal((await m.reg.playerLeft(lobby.id, { user_id: a.uid, seat: t.seat })).result, 'ok');
   assert.equal(m.reg.presenceOf(a.uid), null);
-  assert.deepEqual(calls[3], [a.uid]);
+  assert.deepEqual(calls[4], [a.uid, b.uid], "a's seat going, and b's lobby (players 1)");
   await m.reg.releasePlayer(b.uid);
   assert.equal(m.reg.presenceOf(b.uid), null);
-  assert.deepEqual(calls[4], [b.uid], 'DELETE /v1/me releases the reserved seat');
+  assert.deepEqual(calls[5], [b.uid], 'DELETE /v1/me releases the reserved seat');
 });
 
 test('presence: leaving the queue with an admitted seat, and the seat lapsing are heard; a listener that throws does not stop the rest', async () => {
@@ -119,7 +122,8 @@ test('dropFollowsBetween: drops the follows either way (and an admitted seat), n
   assert.equal(await m.reg.dropFollowsBetween(c.uid, a.uid), 1);
   assert.equal(m.reg.presenceOf(c.uid), null);
   assert.ok(![...lobby.seats.values()].some((s) => s.uid === c.uid), 'the seat went with the ticket');
-  assert.deepEqual(calls, [[c.uid]]);
+  const inLobby = [...new Set([...lobby.seats.values()].map((s) => s.uid))];
+  assert.deepEqual(calls, [[c.uid, ...inLobby].sort((x, y) => x - y)], "c's seat, and (RJ 602) the lobby of those left in it");
   assert.equal(m.reg.poll(qc.queued.ticket, c.install), null);
 });
 
