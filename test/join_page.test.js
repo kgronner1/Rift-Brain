@@ -13,6 +13,15 @@ const SITE_FILE = path.join(__dirname, '..', 'web', 'join', 'site.json');
 const site = () => JSON.parse(fs.readFileSync(SITE_FILE, 'utf8'));
 const build = () => import('../web/join/build.mjs');
 
+// site.json as it was before any iOS value or the Play upload key's fingerprint was known (RJ 588 has since filled most
+// in): the "not known yet" cases build from this, never from whatever site.json holds today.
+function unknownSite() {
+  const s = site();
+  s.android.alpha.sha256.upload = null;
+  s.ios = { team_id: null, alpha: { bundle_id: null }, dev: { bundle_id: null }, testflight_url: null };
+  return s;
+}
+
 const UA = {
   android: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36',
   iphone: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
@@ -35,8 +44,9 @@ async function pageApi(s = site()) {
 const text = (v) => JSON.stringify(v);
 
 test('site.json builds: both packages\' fingerprints, an empty iOS association until its values are known, the unknowns listed', async () => {
-  const { buildSite, appleAppSiteAssociation } = await build();
-  const { files, unknown } = buildSite(site());
+  const { buildSite } = await build();
+  assert.doesNotThrow(() => buildSite(site()), 'the live site.json builds');
+  const { files, unknown } = buildSite(unknownSite());
   assert.deepEqual(files.map((f) => [f.key, f.contentType]), [
     ['index.html', 'text/html; charset=utf-8'],
     ['.well-known/assetlinks.json', 'application/json'],
@@ -188,7 +198,7 @@ test('valid, Android: the name, Open the game for the release package, the four 
 });
 
 test('valid, iPhone: Open the game by the riftjumpers:// scheme; TestFlight when known, else coming soon; no Android steps; the switch back', async () => {
-  const { RJ } = await pageApi();
+  const { RJ } = await pageApi(unknownSite());
   const v = RJ.view({ env: 'alpha', id: 'ab23cd45ef', platform: 'ios', lookup: 'valid', inviter: 'nova' });
   assert.equal(v.title, 'nova invited you to play Rift Jumpers');
   assert.equal(v.name, 'nova');
@@ -198,7 +208,7 @@ test('valid, iPhone: Open the game by the riftjumpers:// scheme; TestFlight when
   assert.deepEqual(v.switches, [{ platform: 'android', label: 'On Android instead?' }]);
   assert.doesNotMatch(text(v), /Google|Play|groups/, 'no Android steps on an iPhone');
 
-  const s = site();
+  const s = unknownSite();
   s.ios.testflight_url = 'https://testflight.apple.com/join/AbCdEf12';
   const { RJ: RJ2 } = await pageApi(s);
   const w = RJ2.view({ env: 'alpha', id: 'ab23cd45ef', platform: 'ios', lookup: 'valid', inviter: 'nova' });
@@ -208,7 +218,7 @@ test('valid, iPhone: Open the game by the riftjumpers:// scheme; TestFlight when
 });
 
 test('the game missing: Chrome\'s #install fallback says so; an Open that left the page in front says it may be; iPhone before TestFlight says not out yet', async () => {
-  const { RJ } = await pageApi();
+  const { RJ } = await pageApi(unknownSite());
   const base = { env: 'alpha', id: 'ab23cd45ef', lookup: 'valid', inviter: 'nova' };
   assert.equal(RJ.view({ ...base, platform: 'android' }).missing, undefined, 'nothing until Open the game was tried');
   assert.equal(RJ.view({ ...base, platform: 'android', installHint: true }).missing,
@@ -220,7 +230,7 @@ test('the game missing: Chrome\'s #install fallback says so; an Open that left t
     "The game isn't on this phone yet.", 'no steps to point at on a dev link');
   assert.equal(RJ.view({ ...base, platform: 'ios', openStalled: true }).missing,
     "The game didn't open: Rift Jumpers for iPhone isn't out yet.");
-  const s = site();
+  const s = unknownSite();
   s.ios.testflight_url = 'https://testflight.apple.com/join/AbCdEf12';
   const { RJ: RJ2 } = await pageApi(s);
   assert.match(RJ2.view({ ...base, platform: 'ios', openStalled: true }).missing, /^Didn't open\? .* Get it below/);
