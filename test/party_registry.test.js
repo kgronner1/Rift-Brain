@@ -344,16 +344,17 @@ test('Quickplay counts every member, whatever their app\'s protocol now: a publi
   assert.ok(heldOf(fresh, m1.uid) && heldOf(fresh, m2.uid), 'both held there, m2 too');
 });
 
-test('the leader\'s other joins need a free seat for each member: join_private and join_user on a seated friend are LOBBY_FULL "That lobby doesn\'t have room for your party."; a follow that resolves into such a lobby fails the same; HOST always fits', async () => {
+test('the leader\'s other joins need a free seat for each member: join_user by a link or on a seated friend is LOBBY_FULL "That lobby doesn\'t have room for your party."; a follow that resolves into such a lobby fails the same; HOST always fits', async () => {
   const m = makeRegistry();
   const [lead, mem, friend] = [player(), player(), player()];
   await makeParty(m, lead, mem);
   const { host, lobby: tight } = await hosted(m, { bots: 2 });
   const full = { result: 'error', code: 'LOBBY_FULL', opts: { message: PARTY_NO_ROOM } };
-  assert.deepEqual(await m.reg.join({ ...lead, mode: 'join_private', code: tight.privateCode }), full);
+  const link = (h) => ({ mode: 'join_user', inviter: { uid: h.uid, uname: h.uname }, invitedBy: [] });
+  assert.deepEqual(await m.reg.join({ ...lead, ...link(host) }), full);
   assert.deepEqual(await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [] }), full);
   assert.equal(seatsOf(tight, lead.uid).length, 0);
-  assert.equal((await m.reg.join({ ...player(), mode: 'join_private', code: tight.privateCode })).result, 'ok', 'a solo player fits');
+  assert.equal((await m.reg.join({ ...player(), ...link(host) })).result, 'ok', 'a solo player fits');
 
   const f = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: friend.uid, uname: friend.uname, friend: true }, invitedBy: [] });
   assert.deepEqual([f.result, f.queued.kind], ['queued', 'follow']);
@@ -361,8 +362,8 @@ test('the leader\'s other joins need a free seat for each member: join_private a
   await takesSeat(m, { ...friend, mode: 'create_private' }, { bots: 2 });
   assert.deepEqual(m.reg.poll(f.queued.ticket, lead.install), full, 'the follow resolved into a lobby the party does not fit');
 
-  const roomy = (await hosted(m, { bots: 1 })).lobby;
-  assert.equal((await m.reg.join({ ...lead, mode: 'join_private', code: roomy.privateCode })).result, 'ok');
+  const { host: roomyHost, lobby: roomy } = await hosted(m, { bots: 1 });
+  assert.equal((await m.reg.join({ ...lead, ...link(roomyHost) })).result, 'ok');
   assert.ok(heldOf(roomy, mem.uid), 'room for both: mem held there');
 
 });
@@ -389,7 +390,7 @@ test('PARTY_AWAY: while a member is away (their away mark, or 40 s without a pol
   assert.deepEqual(view(m, lead.uid).members.map((x) => x.away), [false, true, false]);
   const away = { result: 'error', code: 'PARTY_AWAY', opts: {} };
   const tries = [
-    { ...lead }, { ...lead, mode: 'create_private' }, { ...lead, mode: 'join_private', code: priv.privateCode },
+    { ...lead }, { ...lead, mode: 'create_private' }, { ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname }, invitedBy: [] },
     { ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [] },
   ];
   for (const p of tries) assert.deepEqual(await m.reg.join(p), away, p.mode);
@@ -976,8 +977,9 @@ test('join_party changes nothing before a refusal: the leader\'s VALIDATION keep
 
   // A member with a reservation of their own in another lobby (a join just before they accepted), the leader in none.
   polled(m, c);
-  const Z = await takesSeat(m, player(), { mode: 'create_private' });
-  const r0 = await m.reg.join({ ...c, mode: 'join_private', code: Z.privateCode });
+  const zHost = player();
+  const Z = await takesSeat(m, zHost, { mode: 'create_private' });
+  const r0 = await m.reg.join({ ...c, mode: 'join_user', inviter: { uid: zHost.uid, uname: zHost.uname }, invitedBy: [] });
   assert.equal(r0.result, 'ok', JSON.stringify(r0));
   const [d] = [player()];
   polled(m, d);

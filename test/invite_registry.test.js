@@ -84,7 +84,7 @@ test('outcome 4: the inviter in a PREGAME lobby with room -> ok, a seat in that 
   assert.deepEqual([tok.lobby, tok.uid, tok.host], [lobby.id, b.uid, false]);
   assert.equal(lobby.seats.get(tok.seat).status, 'reserved');
 
-  // A private lobby: its code comes with the seat, as join_private's does.
+  // A private lobby: its code comes with the seat (the contract's private_code, which no client shows).
   const host = player({ mode: 'create_private' });
   const c = await m.reg.join(host);
   const priv = [...m.reg.lobbies.values()].find((l) => l.privateCode);
@@ -143,14 +143,13 @@ test('outcome 4: INGAME, POSTGAME or full -> queued, kind lobby; seated at the n
   assert.equal(tokenOf(pb.data, m.clock.t).lobby, lobby.id);
   assert.equal(m.reg.poll(rc.queued.ticket, c.install).result, 'ok');
 
-  // Full in PREGAME: an invite waits for a seat, where a code join is told LOBBY_FULL.
+  // Full in PREGAME: an invite waits for a seat.
   const m2 = makeRegistry();
   const x = player({ mode: 'create_private' });
   const cx = await m2.reg.join(x);
   const full = bootingLobbies(m2.reg)[0];
   await m2.reg.heartbeat(full.id, beat(full, 'PREGAME', { bots: 3 }));
   assert.equal(m2.reg.poll(cx.queued.ticket, x.install).result, 'ok');
-  assert.equal((await m2.reg.join(player({ mode: 'join_private', code: full.privateCode }))).code, 'LOBBY_FULL');
   const y = follower(x);
   const ry = await m2.reg.join(y);
   assert.deepEqual([ry.result, ry.queued.kind, ry.queued.message], ['queued', 'lobby', 'That lobby is full. You will join when a seat opens.']);
@@ -203,14 +202,14 @@ test('follow -> seated: the inviter hosts (create_private); the new lobby takes 
   }
 });
 
-test('follow -> seated: a code join (join_private) by the inviter brings the followers too', async () => {
+test('follow -> seated: an inviter who joins a friend\'s private lobby brings the followers too', async () => {
   const m = makeRegistry();
   const host = player({ mode: 'create_private' });
   const c = await m.reg.join(host);
   const lobby = bootingLobbies(m.reg)[0];
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
   m.reg.poll(c.queued.ticket, host.install);
-  const a = player({ mode: 'join_private', code: lobby.privateCode });
+  const a = follower(host);
   const b = follower(a);
   const q = await m.reg.join(b);
   assert.equal((await m.reg.join(a)).result, 'ok');
@@ -250,11 +249,11 @@ test('follow -> full: as many followers as fit are seated, FIFO; the rest wait f
   const lobby = bootingLobbies(m.reg)[0];
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 1 }));
   assert.equal(m.reg.poll(c.queued.ticket, x.install).result, 'ok');
-  const a = player({ mode: 'join_private', code: lobby.privateCode });
+  const a = follower(x);
   const fs = [follower(a), follower(a), follower(a)];
   const qs = [];
   for (const f of fs) qs.push(await m.reg.join(f));
-  // x + 1 bot + a leaves one seat: the first follower gets it. (A code join is not placed by its followers.)
+  // x + 1 bot + a leaves one seat: the first follower gets it. (A join_user is not placed by its followers.)
   assert.equal((await m.reg.join(a)).result, 'ok');
   assert.equal(m.reg.poll(qs[0].queued.ticket, fs[0].install).result, 'ok');
   const p1 = m.reg.poll(qs[1].queued.ticket, fs[1].install);
@@ -604,7 +603,7 @@ test('join_user refuses the caller\'s own invite, and UPDATE_REQUIRED / SERVER_B
   assert.deepEqual([self.result, self.code], ['error', 'VALIDATION']);
   assert.equal((await m.reg.join(follower(a, { wire: 16 }))).code, 'UPDATE_REQUIRED');
   assert.equal((await m.reg.join(follower(a, { wire: 18 }))).code, 'SERVER_BEHIND', 'a follow on a protocol this box cannot run');
-  // Seated already, the inviter's lobby needs no manifest entry of its own: a seat as join_private would give.
+  // Seated already, the inviter's lobby needs no manifest entry of its own: a seat at once.
   const x = player();
   const { lobby } = await seatByQuickplay(m, x);
   m.manifest.entries = [];

@@ -491,7 +491,7 @@ test('party/leave and party/away are limited per account as generously as party/
   ok(await s.away(8));
 });
 
-test('a leader\'s join_private into a lobby without a seat per member: LOBBY_FULL "That lobby doesn\'t have room for your party."', async (t) => {
+test('a leader\'s join_user by link into a lobby without a seat per member: LOBBY_FULL "That lobby doesn\'t have room for your party."', async (t) => {
   const s = await start(t);
   ok(await s.poll(7));
   for (const uid of [8, 9]) ok(await s.join(uid, { invite: await s.mint(7) }));
@@ -499,7 +499,7 @@ test('a leader\'s join_private into a lobby without a seat per member: LOBBY_FUL
   assert.equal(host.body.result, 'queued');
   const lobby = [...s.reg.lobbies.values()][0];
   await s.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME', { bots: 1 }), join_policy: 'friends' });
-  assertError(await s.matchJoin(7, { mode: 'join_private', code: lobby.privateCode }), 'LOBBY_FULL',
+  assertError(await s.matchJoin(7, { mode: 'join_user', invite: await s.mint(10) }), 'LOBBY_FULL',
     { message: "That lobby doesn't have room for your party." });
 });
 
@@ -507,7 +507,7 @@ test('join_party over /v1/match/join: VALIDATION outside a party; the leader qui
   const s = await start(t);
   assertError(await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_party' } }), 'VALIDATION', { message: "You're not in a party." });
   assertError(await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_partyx' } }), 'VALIDATION',
-    { message: 'Choose quickplay, create_private, join_private, join_user or join_party.' });
+    { message: 'Choose quickplay, create_private, join_user or join_party.' });
   ok(await s.poll(7));
   ok(await s.poll(8));
   ok(await s.join(8, { invite: await s.mint(7) }));
