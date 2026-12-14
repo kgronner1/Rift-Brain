@@ -722,7 +722,7 @@ contract is Wobble Planet `specs/invite-links.md`, section 2 (additive to spec s
 - **Mint:** `POST /v1/me/invites` 🔒 `{}`, ok `{invite: {id, url, expires_in}}`. Every call is a new row in `invites`
   (`migrations/0007_invites.sql`): 10 characters of `23456789abcdefghjkmnpqrstuvwxyz` from `crypto.randomInt`, live
   86400 s. `url` is `JOIN_URL_BASE/<id>`; the client never builds one. Refusals, in order: the session;
-  `VALIDATION` "Invites are off right now. Share your lobby code instead." while `flags.invites` is false; `RATE_LIMITED`
+  `VALIDATION` "Invite links are off right now." while `flags.invites` is false; `RATE_LIMITED`
   30 an hour per account (`invite-mint-uid`); `AUTH_INVALID` for a gone account. Guests may mint. Not a multiplayer
   route.
 - **Lookup:** `GET /v1/invites/:id`, public: mounted ahead of the client-header gates, so a browser calls it with no
