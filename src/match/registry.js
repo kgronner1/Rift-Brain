@@ -9,9 +9,8 @@
 // POSTGAME) as a spectator, who gets a ship at the next PREGAME; an older server refuses a mid-match handshake
 // (MATCH_IN_PROGRESS) and never sends the field. So a lobby is *seatable* in PREGAME, or in INGAME or POSTGAME while
 // its latest heartbeat says admits_spectators: true; never while BOOTING (seatable()).
-// - A code join, an invite, a follower and the lobby wait take a seat in a seatable lobby with room. LOBBY_FULL is
-//   still only a full PREGAME's answer: a full running lobby, or one whose server does not admit spectators, is waited
-//   on (a seat that opens there, or its next PREGAME).
+// - An invite, a follower and the lobby wait take a seat in a seatable lobby with room. A full lobby, or a running one
+//   whose server does not admit spectators, is waited on (a seat that opens there, or its next PREGAME).
 // - A spectator holds its seat as a player does: its token reserves it, player-joined seats it, and the heartbeat's
 //   players lists it.
 // - Quickplay takes the fullest public PREGAME lobby with room, else the fullest seatable POSTGAME one (it plays
@@ -21,10 +20,10 @@
 // Invite links (RJ 458; Wobble Planet specs/invite-links.md, 2.3): join_user joins the inviter wherever they hold a
 // seat, else waits for them as a `follow` ticket (the queue's second kind here):
 // - The inviter's seat is their reservation if they hold one (a join gives up the others), else a seat they took.
-// - Seated in a seatable lobby of the caller's (wire, fp) with room: a seat, as join_private gives. Not seatable
-//   (booting, or mid-match on a server that does not admit spectators) or full: the lobby wait, which for an invite
-//   (gap-fill) waits while the lobby is full in PREGAME too, rather than failing LOBBY_FULL as a code join's does
-//   (spec 1 and 2.3: "full" means the next seat or the next PREGAME).
+// - Seated in a seatable lobby of the caller's (wire, fp) with room: a seat. Not seatable (booting, or mid-match on a
+//   server that does not admit spectators) or full: the lobby wait, which for an invite (gap-fill) waits while the
+//   lobby is full in PREGAME too, rather than failing LOBBY_FULL (spec 1 and 2.3: "full" means the next seat or the
+//   next PREGAME).
 // - No seat: a follow ticket, for followWindowMs (600 s; FOLLOW_WINDOW_SEC). The moment the inviter holds a seat its
 //   live followers are seated there while it is seatable with room, FIFO, and the rest turn into the lobby wait above;
 //   a follower on another protocol is told LOBBY_WRONG_VERSION. Followers of a follower come along the same way. A
@@ -52,9 +51,9 @@
 // seated player's lobby is described to their friends (lobbyOf(): kind, state, mode, arena, players, bots, access), and
 // onPresence also hears a player whose lobby's description changed. A private INVITE ONLY lobby takes a join_user
 // {friend} only when a player seated there holds a live in-app invite to the joiner (the route passes them as
-// `invitedBy`), else LOBBY_INVITE_ONLY; an invite link, a code (join_private) and a Quickplay lobby are never refused
-// for it. A ticket join_user {friend} made is checked again when it would be seated (a follow, the lobby wait), against
-// the invites the joiner held when they joined.
+// `invitedBy`), else LOBBY_INVITE_ONLY; an invite link and a Quickplay lobby are never refused for it. A
+// ticket join_user {friend} made is checked again when it would be seated (a follow, the lobby wait), against the
+// invites the joiner held when they joined.
 //
 // Parties (RJ 604 stage 1; Wobble Planet specs/friends.md, 2.9): a party is one place, the leader's. Membership is
 // parties.js's (in memory, a restart ends every party); the registry does the rest, under the lock like every other
@@ -88,9 +87,9 @@
 //   kept seat of their own. Every refusal comes before anything changes: the caller's other reservations go only once
 //   the seat is theirs.
 // - The leader's own joins (every mode but join_party): PARTY_AWAY while another member is away (before anything
-//   changes); then only where every member fits: Quickplay counts every member (seatsFor()); a join_private, a
-//   join_user (a seat, its lobby wait, a follow that resolves) needs a free seat for each member who holds none there
-//   (seatsNeeded()), else LOBBY_FULL "That lobby doesn't have room for your party." (PARTY_NO_ROOM). HOST's own lobby is
+//   changes); then only where every member fits: Quickplay counts every member (seatsFor()); a join_user (a seat, its
+//   lobby wait, a follow that resolves) needs a free seat for each member who holds none there (seatsNeeded()), else
+//   LOBBY_FULL "That lobby doesn't have room for your party." (PARTY_NO_ROOM). HOST's own lobby is
 //   new, so it always fits (gap-fill: its creator's ticket is never refused for the party). A follow or wait that seats
 //   the leader later is not refused PARTY_AWAY (gap-fill: the start was the request; an away member's seat is kept).
 // - A member's own joins (every mode but join_party) take them out of the party first; join_user {friend} naming their
@@ -413,17 +412,14 @@ function createMatchRegistry({
     return null;
   }
 
+  // A private lobby's key: what says it is private, to its server and back in the heartbeat. Nothing finds a lobby by it
+  // and no player sees it (RJ 605).
   function newCode() {
     for (;;) {
       let code = '';
       for (let i = 0; i < 4; i++) code += CODE_ALPHABET[Math.floor(random() * CODE_ALPHABET.length)];
-      if (!findByCode(code)) return code;
+      if (![...lobbies.values()].some((l) => l.privateCode === code)) return code;
     }
-  }
-
-  function findByCode(code) {
-    for (const l of lobbies.values()) if (l.privateCode && l.privateCode === code) return l;
-    return null;
   }
 
   function newLobby(fields) {
@@ -560,7 +556,6 @@ function createMatchRegistry({
   function poolKey(t) {
     switch (t.target.type) {
       case 'lobby': return `lobby:${t.target.lobbyId}`;
-      case 'code': return `code:${t.target.code}`;
       case 'follow': return `follow:${t.target.inviterUid}`;
       default: return `${t.target.type}:${t.wire}:${t.fp}`;
     }
@@ -703,11 +698,11 @@ function createMatchRegistry({
     t.failedAt = now();
   }
 
-  // The ticket's lobby is gone: its creator is told INTERNAL, a code joiner LOBBY_NOT_FOUND, and a player waiting on
-  // an invite that the match has ended.
+  // The ticket's lobby is gone: its creator is told INTERNAL, and a player waiting on an invite LOBBY_NOT_FOUND, that
+  // the match has ended.
   function lobbyGone(t) {
     if (t.target.host) fail(t, 'INTERNAL');
-    else fail(t, 'LOBBY_NOT_FOUND', t.target.invited ? { message: MATCH_ENDED } : null);
+    else fail(t, 'LOBBY_NOT_FOUND', { message: MATCH_ENDED });
   }
 
   function admit(t, lobby) {
@@ -1064,12 +1059,6 @@ function createMatchRegistry({
 
     for (const t of tickets.values()) {
       if (!isWaiting(t)) continue;
-      if (t.target.type === 'code') {
-        const l = findByCode(t.target.code);
-        if (!l) { fail(t, 'LOBBY_NOT_FOUND'); continue; }
-        if (l.wire !== t.wire || l.fp !== t.fp) { fail(t, 'LOBBY_WRONG_VERSION'); continue; }
-        t.target = { type: 'lobby', lobbyId: l.id, host: false };
-      }
       if (t.target.type === 'lobby') {
         const l = lobbies.get(t.target.lobbyId);
         if (!l) { lobbyGone(t); continue; }
@@ -1136,7 +1125,7 @@ function createMatchRegistry({
 
   // --- the API's operations ----------------------------------------------------------------------------------------
 
-  // POST /v1/match/join. p: {mode, code?, uid, uname, install, wire, fp}. Resolves
+  // POST /v1/match/join. p: {mode, uid, uname, install, wire, fp}. Resolves
   // {result:'ok', data} | {result:'queued', queued} | {result:'error', code, opts}.
   function join(p) {
     return locked(async () => {
@@ -1157,28 +1146,6 @@ function createMatchRegistry({
       // so only once it is sure of its seat (nothing changes before its refusals).
       if (mode !== 'join_party') releasePlayer(p.uid);
       const who = { uid: p.uid, uname: p.uname, install: p.install, wire: p.wire, fp: p.fp };
-
-      if (mode === 'join_private') {
-        const code = normalizeCode(p.code);
-        const l = CODE_RE.test(code) ? findByCode(code) : null;
-        if (!l) {
-          // A restarted brain has not heard from every lobby yet: wait for the heartbeats before saying "no such lobby".
-          if (inGrace() && CODE_RE.test(code)) return { result: 'queued', queued: queuedView(enqueue({ ...who, target: { type: 'code', code } })) };
-          return err('LOBBY_NOT_FOUND');
-        }
-        if (l.wire !== p.wire || l.fp !== p.fp) return err('LOBBY_WRONG_VERSION');
-        const need = seatsNeeded(p.uid, l);
-        if (need > 1 && !roomFor(l, need)) return err('LOBBY_FULL', { message: PARTY_NO_ROOM });
-        const ahead = waitingFor(l) > 0;
-        if (seatable(l) && hasRoom(l) && !ahead && !inGrace()) {
-          const seat = reserve(l, who, SEAT_RESERVATION_MS);
-          followInto(l, p.uid);
-          return { result: 'ok', data: joinData(l, seat, { ...who, host: false }) };
-        }
-        if (l.state === 'PREGAME' && !hasRoom(l)) return err('LOBBY_FULL');
-        if (l.state !== 'BOOTING' && queueFull()) return err('NO_CAPACITY');
-        return { result: 'queued', queued: queuedView(enqueue({ ...who, target: { type: 'lobby', lobbyId: l.id, host: false } })) };
-      }
 
       if (mode === 'join_user') {
         const inviter = p.inviter;

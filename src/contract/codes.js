@@ -113,7 +113,7 @@ const CODES = Object.freeze({
   LOBBY_NOT_FOUND: {
     status: 404,
     channels: ['http'],
-    message: "There's no lobby with that code.",
+    message: 'That lobby is gone.',
     retry: { kind: 'never' },
     scope: 'request',
     action: { kind: 'dismiss' },

@@ -115,7 +115,7 @@ async function seatedLobby(uids, { private: priv = false } = {}) {
   for (const uid of uids) {
     const p = player({ uid, uname: `pilot${uid}`, install: `install-${uid}` });
     if (priv && !lobby) p.mode = 'create_private';
-    else if (lobby && lobby.privateCode) Object.assign(p, { mode: 'join_private', code: lobby.privateCode });
+    else if (lobby && lobby.privateCode) Object.assign(p, { mode: 'join_user', inviter: { uid: uids[0], uname: `pilot${uids[0]}` } });
     const r = await reg.join(p);
     for (const l of reg.lobbies.values()) if (l.state === 'BOOTING') await reg.heartbeat(l.id, beat(l, 'PREGAME'));
     if (r.result === 'queued') await reg.poll(r.queued.ticket, p.install);

@@ -9,7 +9,7 @@ const { createRemoteConfig } = require('../src/config/remote');
 const { signSession, verify } = require('../src/auth/tokens');
 const { CODES } = require('../src/contract/codes');
 const { newInviteId, INVITE_ID_RE } = require('../src/storage/invites');
-const { SESSION_KEY, JOIN_KEY, FP_A, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
+const { SESSION_KEY, JOIN_KEY, FP_A, FP_B, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
 const { fakeFriends } = require('./friends_fixture');
 
 const USERS = { 7: 'nova', 8: 'vega', 9: 'rigel', 10: 'deneb' };
@@ -293,6 +293,9 @@ test('join_user: queued kind follow naming the inviter; the inviter quickplays; 
   const c = await s.join({ mode: 'join_user', invite: id }, { uid: 9, hdr: { 'X-RJ-Install': 'install-9' } });
   assert.equal(c.body.result, 'ok');
   assert.deepEqual(Object.keys(c.body.data).sort(), ['host', 'join_token', 'port']);
+
+  // A friend on another build's protocol cannot play there.
+  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 10, hdr: { 'X-RJ-Install': 'install-10', 'X-RJ-Wire-Fp': FP_B } }), 'LOBBY_WRONG_VERSION');
 });
 
 test('join_user: a follow times out with FOLLOW_TIMEOUT at /v1/queue (the window from the registry); DELETE cancels one', async (t) => {

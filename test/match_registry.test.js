@@ -114,36 +114,6 @@ test('create_private boots a lobby, answers queued with a short poll, then hands
   assert.equal(joinToken(ok.data, clock.t).host, true);
 });
 
-test('join_private: ok, LOBBY_NOT_FOUND, LOBBY_FULL, LOBBY_WRONG_VERSION, and queued while the match runs', async () => {
-  const { reg, clock } = makeRegistry({ entries: [manifestEntry(17, FP_A), manifestEntry(17, FP_B)] });
-  const creator = player({ mode: 'create_private' });
-  const c = await reg.join(creator);
-  const lobby = onlyLobby(reg);
-  await reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
-  reg.poll(c.queued.ticket, creator.install);
-  const code = lobby.privateCode;
-
-  assert.equal((await reg.join(player({ mode: 'join_private', code: 'ZZZZ' === code ? 'YYYY' : 'ZZZZ' }))).code, 'LOBBY_NOT_FOUND');
-  assert.equal((await reg.join(player({ mode: 'join_private', code: '12' }))).code, 'LOBBY_NOT_FOUND');
-  assert.equal((await reg.join(player({ mode: 'join_private', code, fp: FP_B }))).code, 'LOBBY_WRONG_VERSION');
-  const joined = await reg.join(player({ mode: 'join_private', code: code.toLowerCase() }));
-  assert.equal(joined.result, 'ok');
-  assert.equal(joined.data.private_code, code);
-  assert.equal(joinToken(joined.data, clock.t).host, false);
-  assert.equal((await reg.join(player({ mode: 'join_private', code }))).result, 'ok');
-  assert.equal((await reg.join(player({ mode: 'join_private', code }))).result, 'ok');
-  assert.equal((await reg.join(player({ mode: 'join_private', code }))).code, 'LOBBY_FULL');
-
-  // The match starts; a fifth player waits for the lobby to come back to PREGAME with room.
-  const seated = [...lobby.seats].map(([seat, s]) => ({ user_id: s.uid, seat }));
-  await reg.heartbeat(lobby.id, beat(lobby, 'INGAME', { players: seated }));
-  const late = player({ mode: 'join_private', code });
-  const q = await reg.join(late);
-  assert.equal(q.result, 'queued');
-  await reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { players: seated.slice(1) }));
-  assert.equal(reg.poll(q.queued.ticket, late.install).result, 'ok');
-});
-
 test('NO_CAPACITY when every port is taken and the lobby-wait queue is at lobby_queue_max', async () => {
   const { reg, view, host } = makeRegistry();
   host.busy = new Set(ENV.GAME_PORTS);
@@ -332,9 +302,9 @@ test('a restarted brain spawns nothing for 30 s, adopts lobbies that heartbeat, 
   const startedBefore = host.started.length;
   const q = await after.reg.join(player());
   assert.equal(q.result, 'queued', 'joins wait out the adoption window');
-  const early = player({ mode: 'join_private', code });
+  const early = player({ mode: 'join_user', inviter: { uid: creator.uid, uname: creator.uname } });
   const eq = await after.reg.join(early);
-  assert.equal(eq.result, 'queued', 'an unknown code waits for the heartbeats too');
+  assert.equal(eq.result, 'queued', 'a friend joining the private lobby waits for the heartbeats too');
   await after.reg.sweep();
   assert.equal(host.started.length, startedBefore, 'nothing is spawned in the window');
 
@@ -348,7 +318,7 @@ test('a restarted brain spawns nothing for 30 s, adopts lobbies that heartbeat, 
   await after.reg.sweep();
   assert.deepEqual(host.stopped, [stray.id], 'only the lobby that never heartbeated is stopped');
   assert.ok(after.reg.lobbies.has(kept.id));
-  assert.equal(after.reg.poll(eq.queued.ticket, early.install).result, 'ok', 'the code resolves to the adopted lobby');
+  assert.equal(after.reg.poll(eq.queued.ticket, early.install).result, 'ok', 'the friend is seated in the adopted lobby');
   assert.ok(host.started.length > startedBefore, 'the quickplay player now gets a lobby');
 });
 

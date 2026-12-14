@@ -105,8 +105,8 @@ test('join: queued while a lobby boots (202, kind lobby), then the poll answers 
   assert.ok(!all.includes(JOIN_KEY), 'JOIN_KEY reached a log line');
 });
 
-test('join: create_private then join_private ok, LOBBY_NOT_FOUND, LOBBY_FULL, LOBBY_WRONG_VERSION', async (t) => {
-  const s = await start(t, { entries: [manifestEntry(17, FP_A), manifestEntry(17, FP_B)] });
+test('join: join_private (RJ 605, retired) is UPDATE_REQUIRED with its own text, for a code that exists, one that does not and none', async (t) => {
+  const s = await start(t);
   const c = await s.join({ mode: 'create_private' });
   assert.equal(c.body.result, 'queued');
   const lobby = onlyLobby(s.reg);
@@ -114,16 +114,17 @@ test('join: create_private then join_private ok, LOBBY_NOT_FOUND, LOBBY_FULL, LO
   const host = await s.call('GET', `/v1/queue/${c.body.queued.ticket}`, { uid: 0 });
   assert.equal(host.body.result, 'ok');
   const code = host.body.data.private_code;
-  assert.match(code, /^[A-Z]{4}$/);
+  assert.match(code, /^[A-Z]{4}$/, 'the creator still gets private_code: the contract removes no field');
 
-  assertError(await s.join({ mode: 'join_private', code: code === 'QQQQ' ? 'XXXX' : 'QQQQ' }, { uid: 8 }), 'LOBBY_NOT_FOUND');
-  assertError(await s.join({ mode: 'join_private', code }, { uid: 8, hdr: { 'X-RJ-Wire-Fp': FP_B } }), 'LOBBY_WRONG_VERSION');
-  for (const uid of [8, 9, 10]) {
-    const r = await s.join({ mode: 'join_private', code }, { uid });
-    assert.equal(r.body.result, 'ok');
-    assert.equal(r.body.data.private_code, code);
+  for (const body of [{ code }, { code: code === 'QQQQ' ? 'XXXX' : 'QQQQ' }, {}]) {
+    const r = await s.join({ mode: 'join_private', ...body }, { uid: 8 });
+    assertError(r, 'UPDATE_REQUIRED');
+    assert.equal(r.body.error.message, 'Lobby codes are gone. Update Rift Jumpers to join your friends.');
+    assert.deepEqual(r.body.error.action, { kind: 'open_store', label: 'Update' });
   }
-  assertError(await s.join({ mode: 'join_private', code }, { uid: 11 }), 'LOBBY_FULL');
+  assert.equal(lobby.seats.size, 1, 'nobody was seated');
+  assert.equal(s.reg.tickets.size, 0, 'and nobody waits');
+  assert.equal(s.host.started.length, 1, 'and nothing was spawned');
 });
 
 test('join: NO_CAPACITY when the lobby-wait queue is at lobby_queue_max', async (t) => {
@@ -156,7 +157,6 @@ test('join: a session is required; a bad mode is VALIDATION', async (t) => {
   const r = await s.join({ mode: 'quickplay' }, { uid: 0 });
   assert.equal(r.body.error.code, 'AUTH_REQUIRED');
   assert.equal((await s.join({ mode: 'ranked' })).body.error.code, 'VALIDATION');
-  assert.equal((await s.join({ mode: 'join_private' })).body.error.code, 'VALIDATION');
   assert.equal((await s.join({ mode: 'quickplay' }, { uid: 999 })).body.error.code, 'AUTH_INVALID');
 });
 

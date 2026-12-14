@@ -1,11 +1,12 @@
 'use strict';
 // Matchmaking (spec 4.10, M4):
-//   POST   /v1/match/join     🔒🎮 {mode: quickplay|create_private|join_private|join_user|join_party, code?, invite?,
-//            friend?}
+//   POST   /v1/match/join     🔒🎮 {mode: quickplay|create_private|join_user|join_party, invite?, friend?}
 //            ok {host, port, join_token, private_code?} | queued (kind lobby, or follow) | LOBBY_NOT_FOUND | LOBBY_FULL |
 //            LOBBY_WRONG_VERSION | NO_CAPACITY | UPDATE_REQUIRED | SERVER_BEHIND | MAINTENANCE (clientHeaders) |
 //            INVITE_INVALID (join_user {invite}) | ACCOUNT_REQUIRED, NOT_FRIENDS, LOBBY_INVITE_ONLY (join_user {friend}) |
 //            PARTY_AWAY (a party's leader)
+// join_private {code}, a private lobby by its code, is retired (RJ 605): no build at alpha's floor sends it. One that
+// still does (an old dev build) is told UPDATE_REQUIRED, which every build shows with its Update button.
 // join_user (RJ 458; Wobble Planet specs/invite-links.md, 2.3), in order: VALIDATION while flags.invites is off, or
 // with no `invite` string; AUTH_INVALID for a gone caller; INVITE_INVALID for an invite unknown, expired or malformed,
 // or (RJ 496, gap-fill) whose inviter and the caller have a block between them either way, which then looks like any
@@ -41,7 +42,8 @@ const friendStorage = require('../../storage/friends');
 const { INVITES_OFF } = require('./invites');
 const { requireFriendsOn } = require('./friends');
 
-const MODES = ['quickplay', 'create_private', 'join_private', 'join_user', 'join_party'];
+const MODES = ['quickplay', 'create_private', 'join_user', 'join_party'];
+const CODES_RETIRED = 'Lobby codes are gone. Update Rift Jumpers to join your friends.';
 
 async function findUserInDb(uid) {
   const [rows] = await getDB().execute('SELECT user_id, username, is_guest FROM users WHERE user_id = ? LIMIT 1', [uid]);
@@ -76,8 +78,8 @@ function registerMatchRoutes(router, {
 
   router.post('/match/join', requireSession, route(async (req, res) => {
     const b = body(req);
-    if (!MODES.includes(b.mode)) fail('VALIDATION', { message: 'Choose quickplay, create_private, join_private, join_user or join_party.' });
-    if (b.mode === 'join_private' && typeof b.code !== 'string') fail('VALIDATION', { message: 'Enter a lobby code.' });
+    if (b.mode === 'join_private') fail('UPDATE_REQUIRED', { message: CODES_RETIRED });
+    if (!MODES.includes(b.mode)) fail('VALIDATION', { message: 'Choose quickplay, create_private, join_user or join_party.' });
     let friendId = null;
     if (b.mode === 'join_user') {
       if ((b.invite === undefined) === (b.friend === undefined)) fail('VALIDATION', { message: 'Send the invite to join, or the friend.' });
@@ -108,7 +110,7 @@ function registerMatchRoutes(router, {
     const c = req.rjClient;
     const invitedBy = friendId !== null && social ? social.invitersOf(user.user_id) : [];
     const r = await match.join({
-      mode: b.mode, code: b.code, inviter, uid: user.user_id, uname: user.username, install: c.install,
+      mode: b.mode, inviter, uid: user.user_id, uname: user.username, install: c.install,
       wire: c.wire, fp: c.fp.toLowerCase(), invitedBy,
     });
     if (inviter && r.result !== 'error') await recheckJoin(user.user_id, inviter.uid, friendId !== null);
@@ -117,4 +119,4 @@ function registerMatchRoutes(router, {
   }));
 }
 
-module.exports = { registerMatchRoutes, MODES };
+module.exports = { registerMatchRoutes, MODES, CODES_RETIRED };
