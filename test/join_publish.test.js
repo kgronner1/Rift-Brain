@@ -79,7 +79,10 @@ test('--dry-run: builds, names each file\'s type and the commands, writes nothin
   assert.match(r.out, /put-object --bucket <JoinBucketName> --key \.well-known\/apple-app-site-association .* --content-type 'application\/json'/);
   assert.match(r.out, /--key index\.html .* --content-type 'text\/html; charset=utf-8'/);
   assert.match(r.out, /--key assets\/akira-expanded\.otf .* --content-type 'font\/otf'/);
-  assert.match(r.out, /not known yet, left out: ios\.team_id/);
+  // Each value site.json does not know yet is named: whichever those are today, so filling one in breaks nothing.
+  const { checkSite } = await import('../web/join/build.mjs');
+  const unknown = checkSite(JSON.parse(fs.readFileSync(path.join(ROOT, 'web', 'join', 'site.json'), 'utf8'))).unknown;
+  assert.deepEqual([...r.out.matchAll(/not known yet, left out: (\S+)/g)].map((m) => m[1]), unknown);
   assert.match(r.out, /create-invalidation --distribution-id <JoinDistributionId> --paths '\/\*'/);
   assert.deepEqual(s.awsLog().map((l) => l.match(/(cloudformation|s3api|cloudfront) (\S+)/).slice(1).join(' ')), ['cloudformation describe-stacks'], 'only the read');
   assert.equal(fs.existsSync(path.join(s.dir, 'bucket')), false);
