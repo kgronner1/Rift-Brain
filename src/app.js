@@ -154,7 +154,7 @@ async function main() {
   const admission = createAdmission({ env, config });
   admission.start();
   // RJ 496: the social long-poll, presence and in-app invites, in memory; presence follows the registry's seats.
-  const social = createSocialHub({ presenceOf: match.presenceOf });
+  const social = createSocialHub({ presenceOf: match.presenceOf, lobbyOf: match.lobbyOf });
   match.onPresence(social.presenceChanged);
   social.start();
   await listen(createPublicApp(null, { v1: { env, remote, match, admission, social } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');

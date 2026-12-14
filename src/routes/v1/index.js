@@ -55,7 +55,8 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   const accounts = accountStore ? { accounts: accountStore } : {};
   if (!social) {
     const presenceOf = match && typeof match.presenceOf === 'function' ? match.presenceOf : undefined;
-    social = createSocialHub({ ...(friendStore ? { store: friendStore } : {}), now, presenceOf });
+    const lobbyOf = match && typeof match.lobbyOf === 'function' ? match.lobbyOf : undefined;
+    social = createSocialHub({ ...(friendStore ? { store: friendStore } : {}), now, presenceOf, lobbyOf });
     if (match && typeof match.onPresence === 'function') match.onPresence(social.presenceChanged);
   }
   router.use(requestId());

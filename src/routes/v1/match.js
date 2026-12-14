@@ -3,7 +3,7 @@
 //   POST   /v1/match/join     🔒🎮 {mode: quickplay|create_private|join_private|join_user, code?, invite?, friend?}
 //            ok {host, port, join_token, private_code?} | queued (kind lobby, or follow) | LOBBY_NOT_FOUND | LOBBY_FULL |
 //            LOBBY_WRONG_VERSION | NO_CAPACITY | UPDATE_REQUIRED | SERVER_BEHIND | MAINTENANCE (clientHeaders) |
-//            INVITE_INVALID (join_user {invite}) | ACCOUNT_REQUIRED, NOT_FRIENDS (join_user {friend})
+//            INVITE_INVALID (join_user {invite}) | ACCOUNT_REQUIRED, NOT_FRIENDS, LOBBY_INVITE_ONLY (join_user {friend})
 // join_user (RJ 458; Wobble Planet specs/invite-links.md, 2.3), in order: VALIDATION while flags.invites is off, or
 // with no `invite` string; AUTH_INVALID for a gone caller; INVITE_INVALID for an invite unknown, expired or malformed,
 // or (RJ 496, gap-fill) whose inviter and the caller have a block between them either way, which then looks like any
@@ -13,7 +13,10 @@
 // friendship instead of an invite: VALIDATION while flags.friends is off (messages.FRIENDS_OFF) or for a friend that is
 // no user id; AUTH_INVALID; ACCOUNT_REQUIRED for a guest (gap-fill: as every friends route); NOT_FRIENDS unless the
 // two are accepted friends with no block either way; then the registry. Any friend may follow any friend, invited or
-// not, into a public or private lobby. A join that is not refused drops the friend's in-app invite to the caller.
+// not, into a public or private lobby -- but a private lobby its host made INVITE ONLY (RJ 602, specs/friends.md 2.8)
+// is LOBBY_INVITE_ONLY unless a player seated there has a live in-app invite out to the caller (the hub's
+// invitersOf(), passed to the registry as `invitedBy`). A join that is not refused drops the friend's in-app invite to
+// the caller.
 // Exactly one of `invite` and `friend`: both or neither is VALIDATION. flags.invites governs only the link half.
 // Its lobby-wait tickets are polled at /v1/queue/:ticket (queue.js), which this registry shares with admission (M6).
 // The client's protocol is its X-RJ-Wire / X-RJ-Wire-Fp headers. The join token is never logged: it is only ever in
@@ -93,9 +96,10 @@ function registerMatchRoutes(router, {
       inviter = { uid: invite.user_id, uname: invite.username };
     }
     const c = req.rjClient;
+    const invitedBy = friendId !== null && social ? social.invitersOf(user.user_id) : [];
     const r = await match.join({
       mode: b.mode, code: b.code, inviter, uid: user.user_id, uname: user.username, install: c.install,
-      wire: c.wire, fp: c.fp.toLowerCase(),
+      wire: c.wire, fp: c.fp.toLowerCase(), invitedBy,
     });
     if (inviter && r.result !== 'error') await recheckJoin(user.user_id, inviter.uid, friendId !== null);
     if (friendId !== null && r.result !== 'error' && social) social.dropInvite(friendId, user.user_id);

@@ -824,6 +824,20 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
   base64url. `POST /v1/match/join {mode: "join_user", friend: <user_id>}` (exactly one of `invite` and `friend`, else
   `VALIDATION`) goes where the friend is exactly as an invite link does (a seat, the lobby wait, a follow); a guest is
   `ACCOUNT_REQUIRED`, `flags.invites` off does not refuse it, and it drops the friend's invite to the caller.
+- **Friends' lobbies (RJ 602, the contract's 2.8):** a friend in a lobby or a match carries `lobby: {ref, kind, state,
+  mode?, arena?, players, bots, max, access, invited}` in the view (`registry.lobbyOf()`, the hub's `friendEntry()`):
+  `ref` 12 characters of base64url off a hash of the lobby's id, the same for everyone in it; `kind` quickplay or
+  private; `state` lobby, match or postmatch; `mode` and `arena` off the game server's heartbeat (a value that is no key
+  is none); `access` the lobby's join policy (the heartbeat's `join_policy` in a private lobby: absent `friends`, a
+  value not known `invite_only`; a Quickplay lobby always `friends`); `invited` the viewer's own, whether anyone seated
+  holds a live invite to them. The lobby's seated members never leave the registry. A change to any of it notifies
+  presence for everyone seated, so their friends' views move. A player two servers both list (the one they left has
+  not seen them go yet) is in the seat they took last, for their friends' view and for a JOIN on them
+  (`seatLobbies()`). **INVITE ONLY:** `join_user {friend}` into a private
+  `invite_only` lobby is `LOBBY_INVITE_ONLY` unless someone seated there invited the joiner (`invitedBy`, read off the
+  hub as they join and kept on the ticket); a follow or a lobby wait about to seat them there fails the same way. A
+  link, a code and Quickplay are never refused by it. `[match] lobby <id> plays <mode> <arena>` and
+  `[match] lobby <id> join policy <was> -> <now>` log each change.
 - **An account's delete and the guest cull** take every row naming it in any user column (`USER_TABLES` lists each
   table with its user columns; the foreign keys cascade too), and tell the hub, which drops its invites and wakes the
   polls naming it. The dev scrub empties both tables (a social graph re-identifies; blocks are the most personal).
@@ -835,12 +849,14 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
 - **Config:** `flags.friends` (default true; the brain's kill switch, blocks keep working) and
   `tunables.social_wait_sec` (default 25, `[5, 25]` as the client's `RemoteConfigSchema.gd`) in both sources. Publish
   them only after Wobble Planet's half has merged, since `publish.sh` runs the client's parser.
-- **Codes** (additive): `ACCOUNT_REQUIRED` (403), `USER_NOT_FOUND` (404), `FRIEND_LIMIT` (409), `NOT_FRIENDS` (403);
-  each retry never, scope request, action dismiss.
+- **Codes** (additive): `ACCOUNT_REQUIRED` (403), `USER_NOT_FOUND` (404), `FRIEND_LIMIT` (409), `NOT_FRIENDS` (403),
+  `LOBBY_INVITE_ONLY` (403, RJ 602); each retry never, scope request, action dismiss.
 
 **Tests.** `test/social_hub.test.js` (the hub with a fake clock: holding, waking, the cap, superseding, restarts,
 races, presence, invites), `test/friends_http.test.js` (every route over HTTP, no database: the checks in order, the
 limits, the poll held and released on a real socket, `join_user {friend}`'s outcomes, the internal mute list),
-`test/friends_registry.test.js` (presence from the registry, `dropFollowsBetween`), `test/friends_config.test.js`, and
+`test/friends_registry.test.js` (presence from the registry, `dropFollowsBetween`), `test/friends_lobbies.test.js`
+(RJ 602: the heartbeat's mode, arena and join policy, the view's `lobby`, INVITE ONLY at the join, the follow and the
+lobby wait, over HTTP too), `test/friends_config.test.js`, and
 `test/friends.db.test.js` (0012, the pair rows, two requests meeting in parallel, the caps, blocks, the cascade, the
 cull, and the routes end to end, with `RJ_TEST_DB`). `ops/db/test/scrub_snapshot.sh` holds the scrub's side.
