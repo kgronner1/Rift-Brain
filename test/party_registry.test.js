@@ -13,6 +13,7 @@ const {
 } = require('../src/match/registry');
 const { ONLINE_MS, MAX_MEMBERS } = require('../src/match/parties');
 const hub = require('../src/social/hub');
+const { createGuestCull } = require('../src/guests/cull');
 const { JOIN_KEY, FP_B, makeRegistry, player, beat } = require('./match_fixture');
 
 function tokenOf(data, nowMs) {
@@ -572,4 +573,18 @@ test('holds: a party member holds (the guest cull passes them by); join_user is 
   // A member holding only a call's seat is not in a lobby: a JOIN on them is a follow, not a seat there.
   const g = await m.reg.join({ ...player(), mode: 'join_user', inviter: { uid: mem.uid, uname: mem.uname, friend: true } });
   assert.deepEqual([g.result, g.queued.kind], ['queued', 'follow']);
+});
+
+test('the guest cull passes a guest in a party by (holds()), and culls them once they have left', async () => {
+  const m = makeRegistry();
+  const [lead, guest] = [player(), player()];
+  polled(m, lead);
+  assert.equal((await accept(m, { ...guest }, lead, { guest: true })).result, 'ok');
+  const deleted = [];
+  const store = { findIdleGuests: async () => [guest.uid], deleteUser: async (uid) => deleted.push(uid) > 0 };
+  const cull = createGuestCull({ config: () => ({ server: { guest_cull_days: 30 } }), match: m.reg, store, logger: m.logger });
+  assert.deepEqual(await cull.sweep(), { culled: 0, held: 1 });
+  await m.reg.leaveParty(guest.uid);
+  assert.deepEqual(await cull.sweep(), { culled: 1, held: 0 });
+  assert.deepEqual(deleted, [guest.uid]);
 });
