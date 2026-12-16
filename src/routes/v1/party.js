@@ -18,12 +18,17 @@
 //   first, as join_user {friend} checks it);
 // - {invite}: as join_user {invite}: VALIDATION while flags.invites is off; INVITE_INVALID for an unknown, expired or
 //   malformed id, or a block either way with its inviter; VALIDATION "That's your own invite.";
+// - PARTY_UNAVAILABLE when the caller has a block either way with any member of the party they would join (it names no
+//   one), read with the inviter's relation again before the registry's lock (nothing under it touches the database);
 // - then the registry (joinParty), under its lock: ok {party: null} when the inviter cannot have a party (their app has
-//   not polled with party=1 within a follow window, and they lead none: a build without parties); PARTY_UNAVAILABLE
-//   when the caller has a block either way with any member (it names no one); PARTY_FULL at 4 members. The inviter's
-//   relation is read again there, so a block or unfriend landing after the check above refuses the join (NOT_FRIENDS,
-//   INVITE_INVALID) or, landing after the join, takes the member out (the block and unfriend routes tell the registry
-//   after their write). Joining a party you are already in answers it again.
+//   not polled with party=1 within a follow window, and they lead none: a build without parties); PARTY_FULL at 4
+//   members. Joining a party you are already in answers it again.
+// - A join that put the caller in a party reads it all again against the members as they are now, as join_user's
+//   recheck does (routes/v1/match.js): a block or unfriend that landed between the first read and the join, or a
+//   member who joined meanwhile with a block against the caller, takes the caller out again (LEAVE's path) and refuses
+//   the join (NOT_FRIENDS, INVITE_INVALID, PARTY_UNAVAILABLE). A block or unfriend landing after that is the block and
+//   unfriend routes' (they tell the registry after their write). Two joiners with a block between them who join at once
+//   may both be refused.
 // - ok {party}: the caller's view of the party, as the long-poll's `party` (its `call` when the leader holds a seat).
 //   Joining by {friend} drops that friend's in-app invites to the caller; {party: null} keeps them (the client follows
 //   by join_user next, and an INVITE ONLY lobby may need them).
@@ -82,29 +87,40 @@ function registerPartyRoutes(router, {
       inviter = { uid: invite.user_id, uname: invite.username };
     }
 
-    // Under the registry's lock: the inviter again, then every other member.
-    const check = async (uids) => {
-      if (byFriend) {
-        const again = await friends.friendRelation(me.user_id, friendId);
-        if (!again.friends || again.blocked) return 'NOT_FRIENDS';
-      } else if (await friends.blockedEitherWay(me.user_id, inviter.uid)) {
-        return 'INVITE_INVALID';
-      }
+    // Outside the registry's lock: a block between the caller and any member of <uids> but the inviter (the inviter's
+    // relation is read just above, and again after the join).
+    const blockWith = async (uids) => {
       for (const u of uids) {
         if (u === me.user_id || u === inviter.uid) continue;
         if (await friends.blockedEitherWay(me.user_id, u)) return 'PARTY_UNAVAILABLE';
       }
       return null;
     };
+    const inviterAgain = async () => {
+      if (byFriend) {
+        const again = await friends.friendRelation(me.user_id, friendId);
+        return !again.friends || again.blocked ? 'NOT_FRIENDS' : null;
+      }
+      return (await friends.blockedEitherWay(me.user_id, inviter.uid)) ? 'INVITE_INVALID' : null;
+    };
+    const refused = await blockWith(match.partyMates(inviter.uid) || []);
+    if (refused) fail(refused);
     const c = req.rjClient;
     const r = await match.joinParty({
       uid: me.user_id, uname: me.username, guest: me.guest, inviter, via: byFriend ? 'friend' : 'link',
-      wire: c.wire, fp: c.fp, check,
+      wire: c.wire, fp: c.fp,
     });
     if (r.result === 'error') fail(r.code, r.opts || {});
     if (r.party === null) {
       sendOk(res, { party: null });
       return;
+    }
+    if (r.joined) {
+      const raced = (await inviterAgain()) || (await blockWith(match.partyMates(me.user_id) || []));
+      if (raced) {
+        await match.leaveParty(me.user_id, `its join raced a block or unfriend: ${raced}`);
+        fail(raced);
+      }
     }
     if (byFriend) social.dropInvite(friendId, me.user_id);
     sendOk(res, { party: social.partyView(me.user_id) });

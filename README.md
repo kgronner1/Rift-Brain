@@ -879,17 +879,24 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   `flags.parties` or `flags.friends` is off; `AUTH_INVALID`; `RATE_LIMITED` past 300 an hour (`party-join-uid`); for
   `{friend}` `ACCOUNT_REQUIRED` (a guest), `NOT_FRIENDS`, `INVITE_INVALID` (no live in-app invite from them); for
   `{invite}` as `join_user {invite}` (`VALIDATION` while `flags.invites` is off or for your own, `INVITE_INVALID`);
-  then, under the registry's lock, `{party: null}` when the inviter leads no party and their app has not polled with
-  `party=1` within 600 s, the inviter's relation again, `PARTY_UNAVAILABLE` (a block either way with any member; it
-  names no one), `PARTY_FULL`. Another party's invite leaves the old party first. Joining by `{friend}` drops that
-  friend's in-app invites to the caller; `{party: null}` keeps them (the fallback `join_user` may need them).
+  `PARTY_UNAVAILABLE` (a block either way with any member of the party they would join; it names no one); then, under
+  the registry's lock, `{party: null}` when the inviter leads no party and their app has not polled with `party=1`
+  within 600 s, `PARTY_FULL`. Nothing under the lock reads the database: a join that put the caller in a party reads
+  the inviter's relation and the members' blocks again afterwards, as `join_user`'s recheck does, and a block or
+  unfriend that landed meanwhile takes them out again and refuses the join (`PARTY_UNAVAILABLE`, `NOT_FRIENDS`,
+  `INVITE_INVALID`). Another party's invite leaves the old party first. Joining by `{friend}` drops that friend's
+  in-app invites to the caller; `{party: null}` keeps them (the fallback `join_user` may need them).
 - **The call:** whenever the leader holds a seat in a lobby, each member who is not there is called in slot order: a
   seat held for them 15 s (`ADMITTED_HOLD_MS`, marked `call` on the seat), once per lobby, only while the lobby is
   seatable with room (else as seats open, at every drain), only on the lobby's protocol, and only while the member's
-  app is online (a poll or a party call in the last 40 s). A held seat counts for room but is not where the member is
-  (presence, `lobbyOf()`, a follow of them) until they take it. `POST /v1/match/join {mode: "join_party"}` takes the
-  held seat as a 60 s reservation, else a seat while there is room, else the lobby wait (`queued`, kind `lobby`, a
-  follow window long; it follows the leader to their next lobby). `VALIDATION` "You're not in a party.", "You lead this
+  app is online (a poll or a party call in the last 40 s), and not while the member holds a seat or a ticket of their
+  own for that lobby (a `join_user` lobby wait on their leader): one member, one seat. A held seat counts for room but
+  is not where the member is (presence, `lobbyOf()`, a follow of them, INVITE ONLY's who-is-there) until they take it.
+  `POST /v1/match/join {mode: "join_party"}` takes the held seat as a 60 s reservation, else a seat while there is
+  room, else the lobby wait (`queued`, kind `lobby`, a follow window long; it follows the leader to their next lobby,
+  an admitted seat not yet collected too, before anyone is seated there, and is seated in slot order; while the
+  leader holds no seat at all it fails `LOBBY_NOT_FOUND` "<NAME> isn't in a lobby right now." (gap-fill) rather than
+  seat the member where the leader was). `VALIDATION` "You're not in a party.", "You lead this
   party." or "Parties are off right now."; `LOBBY_NOT_FOUND` "<NAME> isn't in a lobby right now."; `LOBBY_WRONG_VERSION`;
   `NO_CAPACITY`. Never refused for an INVITE ONLY lobby's policy.
 - **Quickplay** counts, beside the leader's followers, the members whose app is online on the leader's protocol: a

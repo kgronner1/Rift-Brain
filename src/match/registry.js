@@ -61,20 +61,24 @@
 // change, and tells its party listeners (onParty) whose party view changed after each operation, as it does presence:
 // - joinParty() (POST /v1/party/join) puts a player in the inviter's party, made if there is none with the inviter
 //   leading; {party: null} when the inviter's app has not polled with party=1 within the follow window and leads none.
-//   The route's check runs under the lock against the members (PARTY_UNAVAILABLE for a block either way; the inviter
-//   again, for a block or unfriend landing meanwhile), then PARTY_FULL. Another party's invite leaves the old party first.
+//   PARTY_FULL at 4. Another party's invite leaves the old party first. Nothing under the lock touches the database: the
+//   route reads the blocks against the members before (PARTY_UNAVAILABLE) and again after the join (partyMates()),
+//   taking the joiner out again when one landed meanwhile.
 // - The call: whenever the leader holds a seat, each member who is not there is called, in slot order: a seat is held
 //   for them in that lobby for ADMITTED_HOLD_MS, marked `call` (the member's view's `call`). Once per lobby; only on
 //   the lobby's protocol, only while it is seatable with room (else as seats open: callParties(), every drain), and
 //   only while the member's app is online (gap-fill: a poll or a party call within 40 s, as Quickplay counts them;
 //   an away member is called once back, if the lobby still has room). A held seat counts for room but is not where
-//   the member is: it is left out of seatLobbies() (so of presence, lobbyOf()'s members and a follow of them) until
-//   join_party takes it.
+//   the member is: it is left out of seatLobbies() (so of presence, lobbyOf()'s members, a follow of them and INVITE
+//   ONLY's who-is-there) until join_party takes it. A member who already holds a seat or a ticket of their own for that
+//   lobby (a join_user lobby wait on their leader) is not called there while they do: one member, one seat.
 //   A call in a lobby the leader has left goes. A member seen with the leader counts as called there (gap-fill).
 // - join_party: the held seat (kept through join()'s releasePlayer, then a 60 s reservation), else a seat while there
 //   is room (gap-fill: ahead of the lobby wait, as calls are), else the lobby wait (kind lobby, a follow window long,
-//   marked with the party: it follows the leader to their next lobby, and is seated in slot order there). Never refused
-//   for a lobby's policy: its tickets carry no viaFriend.
+//   marked with the party: it follows the leader to their next lobby, and is seated in slot order there; an admitted
+//   seat not yet collected moves too). Never refused for a lobby's policy: its tickets carry no viaFriend. Gap-fill: a
+//   party wait follows the leader, so while the leader holds no seat at all it is failed LOBBY_NOT_FOUND ("<NAME> isn't
+//   in a lobby right now.") rather than seating the member in the lobby the leader left.
 // - Quickplay counts, beside the followers, the leader's members whose app polled (or made a party call) within 40 s on
 //   the leader's protocol (seatsFor()).
 // - Leaving (LEAVE, a block, the end of a friendship, 600 s unseen, an account's delete): the member's call and their
@@ -396,10 +400,11 @@ function createMatchRegistry({
 
   // RJ 602: whether ticket or joiner <t> may not take a seat in <lobby>: a private INVITE ONLY lobby, a join_user
   // {friend}, and no one seated there among those who had a live in-app invite out to them when they joined.
+  // RJ 604: a party call's held seat is not someone there.
   function refusedByPolicy(lobby, t) {
     if (!lobby.privateCode || lobby.joinPolicy === 'friends' || t.viaFriend !== true) return false;
     const by = new Set(t.invitedBy || []);
-    for (const s of lobby.seats.values()) if (by.has(s.uid)) return false;
+    for (const s of lobby.seats.values()) if (!s.call && by.has(s.uid)) return false;
     return true;
   }
 
@@ -737,47 +742,80 @@ function createMatchRegistry({
     return c && lp && c.lobby.ref === lp.lobby.ref ? c : null;
   }
 
-  // The waiting join_party ticket of member <uid> in party <partyId>, or null.
+  // The join_party ticket of member <uid> in party <partyId> that has not failed (waiting, or admitted and not yet
+  // collected), or null.
   function partyWaitOf(uid, partyId) {
-    for (const t of tickets.values()) if (t.uid === uid && t.party === partyId && isWaiting(t)) return t;
+    for (const t of tickets.values()) if (t.uid === uid && t.party === partyId && !t.failed) return t;
     return null;
   }
 
-  // Leader <leaderUid> holds a seat in <lobby>: each member who is not there is called, in slot order, while the lobby
-  // is seatable with room (the rest as seats open: callParties). A member waiting through join_party's lobby wait has
-  // their ticket moved to this lobby and seated in their turn instead. A call elsewhere goes.
+  // An admitted ticket's seat goes back; the ticket waits again.
+  function unadmit(t) {
+    if (!t.admitted) return;
+    const l = lobbies.get(t.admitted.lobbyId);
+    const s = l && l.seats.get(t.admitted.seat);
+    if (s && s.uid === t.uid && s.status === 'reserved') l.seats.delete(t.admitted.seat);
+    t.admitted = null;
+    t.admittedAt = null;
+  }
+
+  // Whether user <uid> holds a seat (not a party call's) or a ticket of their own (not a party wait) for <lobby>, or a
+  // follow of <leaderUid> that will end there: a call would give them a second seat in it.
+  function holdsOwnIn(lobby, uid, leaderUid) {
+    for (const s of lobby.seats.values()) if (s.uid === uid && !s.call) return true;
+    for (const t of tickets.values()) {
+      if (t.uid !== uid || t.failed || t.party) continue;
+      if (t.admitted && t.admitted.lobbyId === lobby.id) return true;
+      if (t.target.type === 'lobby' && t.target.lobbyId === lobby.id) return true;
+      if (t.target.type === 'follow' && t.target.inviterUid === leaderUid) return true;
+    }
+    return false;
+  }
+
+  // Leader <leaderUid> holds a seat in <lobby>. First every member's call and join_party wait follow the leader there:
+  // a call elsewhere goes, a wait (an admitted one's seat elsewhere given back) is moved to this lobby. Then each member
+  // who is not there is seated in slot order while the lobby is seatable with room (the rest as seats open:
+  // callParties): a moved wait is admitted, anyone else called -- once per lobby, online, on the lobby's protocol, and
+  // not while they hold a seat or a ticket of their own for it.
   function callInto(lobby, leaderUid) {
     if (!partiesOn() || inGrace()) return;
     const party = parties.ledBy(leaderUid);
     if (!party) return;
     const where = seatLobbies();
     if (where.get(leaderUid) !== lobby) return;
+    const due = [];
     for (const m of parties.bySlot(party)) {
       if (m.uid === leaderUid) continue;
       const c = liveCall(m);
       if (m.call && (!c || c.lobby !== lobby)) dropCall(m);
+      const wait = partyWaitOf(m.uid, party.id);
+      if (wait && wait.admitted && wait.admitted.lobbyId !== lobby.id) unadmit(wait);
       if (where.get(m.uid) === lobby) {
         m.called.add(lobby.id);
         continue;
       }
-      const wait = partyWaitOf(m.uid, party.id);
       if (wait) {
         m.called.add(lobby.id);
+        if (wait.admitted) continue;
         if (wait.target.type !== 'lobby' || wait.target.lobbyId !== lobby.id) {
           wait.target = { type: 'lobby', lobbyId: lobby.id, host: false, waitForRoom: true, invited: true };
         }
-        if (wait.wire !== lobby.wire || wait.fp !== lobby.fp) {
-          fail(wait, 'LOBBY_WRONG_VERSION');
-          continue;
-        }
-        if (!seatable(lobby) || !hasRoom(lobby)) return;
-        admit(wait, lobby);
+        if (wait.wire !== lobby.wire || wait.fp !== lobby.fp) fail(wait, 'LOBBY_WRONG_VERSION');
+        else due.push({ m, wait });
         continue;
       }
       if (m.called.has(lobby.id) || !parties.online(m.uid)) continue;
       const proto = parties.protocolOf(m.uid);
       if (!proto || proto.wire !== lobby.wire || proto.fp !== lobby.fp) continue;
-      if (!seatable(lobby) || !hasRoom(lobby)) return;
+      if (holdsOwnIn(lobby, m.uid, leaderUid)) continue;
+      due.push({ m, wait: null });
+    }
+    for (const { m, wait } of due) {
+      if (!seatable(lobby) || !hasRoom(lobby)) break;
+      if (wait) {
+        admit(wait, lobby);
+        continue;
+      }
       const seat = reserve(lobby, m, ADMITTED_HOLD_MS);
       lobby.seats.get(seat).call = party.id;
       m.call = { lobbyId: lobby.id, seat };
@@ -786,15 +824,30 @@ function createMatchRegistry({
     }
   }
 
-  // Every party: its leader's lobby calls (callInto), or, the leader holding no seat, every call goes.
+  // Every party: its leader's lobby calls (callInto), or, the leader holding no seat, every call goes and every
+  // join_party wait fails (gap-fill: a party wait follows the leader, never into the lobby they left).
   function callParties() {
     if (!partiesOn() || !parties.size) return;
     const where = seatLobbies();
     for (const party of [...parties.all()]) {
       const l = where.get(party.leader);
-      if (l) callInto(l, party.leader);
-      else for (const m of party.members.values()) dropCall(m);
+      if (l) {
+        callInto(l, party.leader);
+        continue;
+      }
+      for (const m of party.members.values()) {
+        dropCall(m);
+        const wait = partyWaitOf(m.uid, party.id);
+        if (!wait) continue;
+        unadmit(wait);
+        fail(wait, 'LOBBY_NOT_FOUND', { message: notInLobby(party) });
+      }
     }
+  }
+
+  // LOBBY_NOT_FOUND's text for a party whose leader holds no seat.
+  function notInLobby(party) {
+    return `${party.members.get(party.leader).uname || 'Your leader'} isn't in a lobby right now.`;
   }
 
   // Ends party <party> (why: for the log): every member's call goes.
@@ -1030,10 +1083,7 @@ function createMatchRegistry({
         if (party.leader === p.uid) return err('VALIDATION', { message: PARTY_LEADER });
         parties.noteCall(p.uid, p);
         const l = seatLobby(party.leader);
-        if (!l) {
-          const name = party.members.get(party.leader).uname || 'Your leader';
-          return err('LOBBY_NOT_FOUND', { message: `${name} isn't in a lobby right now.` });
-        }
+        if (!l) return err('LOBBY_NOT_FOUND', { message: notInLobby(party) });
         if (l.wire !== p.wire || l.fp !== p.fp) return err('LOBBY_WRONG_VERSION');
         const m = party.members.get(p.uid);
         m.called.add(l.id);
@@ -1099,19 +1149,18 @@ function createMatchRegistry({
 
   // --- parties' operations (RJ 604) --------------------------------------------------------------------------------
 
-  // POST /v1/party/join, after the route's checks. p: {uid, uname, guest, inviter: {uid, uname, guest?}, via: 'friend' |
-  // 'link', wire, fp, check}. check(uids): run under the lock with the target party's members (or the inviter, for a
-  // party not yet made); resolves an error code to refuse with, or null. Resolves {result: 'ok', party: id | null}
-  // (null: the inviter cannot have a party) or an error.
+  // POST /v1/party/join, after the route's checks (the database's, read before: none under the lock). p: {uid, uname,
+  // guest, inviter: {uid, uname, guest?}, via: 'friend' | 'link', wire, fp}. Resolves {result: 'ok', party: id | null,
+  // joined} (null: the inviter cannot have a party; joined: this call put them in it, so the route reads the blocks
+  // again against the members as they are now) or an error.
   function joinParty(p) {
     return locked(async () => {
-      if (!partiesOn()) return { result: 'ok', party: null };
+      if (!partiesOn()) return { result: 'ok', party: null, joined: false };
       parties.noteCall(p.uid, p);
       const target = parties.of(p.inviter.uid);
-      if (!target && !parties.capable(p.inviter.uid)) return { result: 'ok', party: null };
-      if (!target || !target.members.has(p.uid)) {
-        const refused = p.check ? await p.check(target ? [...target.members.keys()] : [p.inviter.uid]) : null;
-        if (refused) return err(refused);
+      if (!target && !parties.capable(p.inviter.uid)) return { result: 'ok', party: null, joined: false };
+      const joined = !target || !target.members.has(p.uid);
+      if (joined) {
         if (target && target.members.size >= MAX_MEMBERS) return err('PARTY_FULL');
         if (parties.of(p.uid)) leaveLocked(p.uid, 'joined another party');
         let party = target;
@@ -1125,11 +1174,12 @@ function createMatchRegistry({
       const party = parties.of(p.uid);
       const l = seatLobby(party.leader);
       if (l) callInto(l, party.leader);
-      return { result: 'ok', party: party.id };
+      return { result: 'ok', party: party.id, joined };
     });
   }
 
-  // POST /v1/party/leave (why: 'LEAVE'), and an account's delete. Resolves whether they were in a party.
+  // POST /v1/party/leave (why: 'LEAVE'), an account's delete, and a join a block raced (party/join's second read).
+  // Resolves whether they were in a party.
   function leaveParty(uid, why = 'LEAVE') {
     return locked(async () => leaveLocked(uid, why));
   }

@@ -1,7 +1,8 @@
 'use strict';
 // RJ 604 stage 1 over HTTP with no database (Wobble Planet specs/friends.md, 2.9): POST /v1/party/join's checks in
 // order ({friend} and {invite}), its answers ({party} as the view's, {party: null}) and the in-app invite it drops;
-// POST /v1/party/leave; GET /v1/me/social?party=1 (a guest's view, the party, a held poll woken for a non-friend);
+// its reads outside the registry's lock and again after the join (a block racing it); POST /v1/party/leave;
+// GET /v1/me/social?party=1 (a guest's view, the party, a held poll woken for a non-friend);
 // join_party through /v1/match/join; and a block, an unfriend and an account deletion taking members out. The stores
 // are test fakes (friends_fixture.js and an invite store); parties.db.test.js drives the real ones.
 const test = require('node:test');
@@ -222,6 +223,70 @@ test('party/join: PARTY_UNAVAILABLE for a block either way with any member (nami
   ok(await s.join(10, { invite: id }), 'a mute is no block');
   assertError(await s.join(11, { invite: id }), 'PARTY_FULL', { message: 'That party is full (4 pilots).' });
   assert.equal(CODES.PARTY_FULL.status, 409);
+});
+
+test('party/join reads the database outside the registry\'s lock: a stalled read holds no join, heartbeat or sweep', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  ok(await s.join(8, { invite: id }));
+  const real = s.friends.blockedEitherWay;
+  let release;
+  let stalled = false;
+  s.friends.blockedEitherWay = async (a, b) => {
+    if (a === 10 && b === 8 && !stalled) {
+      stalled = true;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return real(a, b);
+  };
+  const pending = s.join(10, { invite: id });
+  for (let i = 0; i < 200 && !stalled; i++) await tick();
+  assert.ok(stalled, 'the join is reading 10\'s blocks against 8');
+  const within = (p) => Promise.race([p.then(() => 'done'), new Promise((resolve) => setTimeout(() => resolve('held'), 500))]);
+  assert.equal(await within(s.reg.sweep()), 'done', 'the sweep is not queued behind the read');
+  assert.equal(await within(s.reg.join({ mode: 'quickplay', uid: 11, uname: 'altair', install: 'install-11', wire: 17, fp: FP_A })), 'done',
+    'nor is a join');
+  release();
+  const d = ok(await pending);
+  assert.deepEqual(d.party.members.map((x) => x.user_id), [7, 8, 10]);
+});
+
+test('party/join: a block landing between the read and the join takes the joiner out again (PARTY_UNAVAILABLE); an unfriend, NOT_FRIENDS; the party as it was', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  ok(await s.join(8, { invite: id }));
+  const real = s.friends.blockedEitherWay;
+  let landed = false;
+  s.friends.blockedEitherWay = async (a, b) => {
+    const r = await real(a, b);
+    if (a === 10 && b === 8 && !landed) {
+      landed = true;
+      // 8 blocks 10 just after the read: the block's own route would find 10 in no party yet.
+      await s.friends.setBlock(8, 10, 'block');
+    }
+    return r;
+  };
+  assertError(await s.join(10, { invite: id }), 'PARTY_UNAVAILABLE', { message: "You can't join that party." });
+  assert.ok(landed);
+  assert.deepEqual([...s.reg.parties.of(7).members.keys()], [7, 8], 'the party as it was');
+  assert.equal(s.reg.parties.of(10), null);
+  assert.match(s.logger.lines.join('\n'), /\[party\] [0-9a-f]{16}: 10 left \(its join raced a block or unfriend: PARTY_UNAVAILABLE\)/);
+  s.friends.blockedEitherWay = real;
+
+  // {friend}: the friendship ends between the read and the join.
+  s.friends.befriend(9, 7);
+  await s.inviteFriend(7, 9);
+  const relation = s.friends.friendRelation;
+  let reads = 0;
+  s.friends.friendRelation = async (a, b) => {
+    const r = await relation(a, b);
+    if (a === 9 && b === 7 && ++reads === 1) await s.friends.removeFriend(9, 7);
+    return r;
+  };
+  assertError(await s.join(9, { friend: 7 }), 'NOT_FRIENDS');
+  assert.deepEqual([...s.reg.parties.of(7).members.keys()], [7, 8]);
 });
 
 test('party/join is limited per account (party-join-uid); party/leave never is, answers {} in a party or not, flags or not', async (t) => {
