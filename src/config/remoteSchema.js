@@ -25,8 +25,11 @@ const ACTION_KINDS = ['dismiss', 'retry', 'open_url', 'open_store', 'login'];
 // friends (RJ 496): clients show the FRIENDS tab's friend parts, INVITE FRIENDS and the badge, and hold the social
 // long-poll, when true; when false the brain refuses every friends route but the block routes, the long-poll and
 // join_user {friend} (VALIDATION, messages.FRIENDS_OFF). Mutes and blocks keep working, and keep filtering emotes.
+// parties (RJ 604): clients show the party strip and accept invites into a party (POST /v1/party/join) when true; when
+// false the brain answers party/join {party: null} (the client follows as before) and join_party VALIDATION, calls no one,
+// and ends every party at its next sweep. Parties also need friends (the long-poll): friends off is parties off.
 const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites',
-  'friends'];
+  'friends', 'parties'];
 // server.rate_limits: every key is per minute unless its name says otherwise; [lo, hi] for each.
 const RATE_LIMITS = Object.freeze({
   login_per_min_ip: [1, 100000],

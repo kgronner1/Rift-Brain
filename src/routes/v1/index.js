@@ -8,7 +8,8 @@
 //   5. notFound, errors   everything that went wrong, as the envelope
 // /v1/match/join (M4) is here when a match registry is given. /v1/queue/:ticket always is: it serves the admission
 // queue (M6) and, with a registry, the lobby wait. The friends routes (RJ 496) always are, over the social hub given
-// (social/hub.js; the brain's main() makes it, wired to the registry's presence), or one of their own.
+// (social/hub.js; the brain's main() makes it, wired to the registry's presence), or one of their own. The party routes
+// (RJ 604, /v1/party/*) are there with a registry, whose parties the hub shows (partyOf, partyMates, onParty).
 
 const express = require('express');
 const { fail } = require('../../contract/envelope');
@@ -26,6 +27,7 @@ const { registerQueueRoutes } = require('./queue');
 const { registerFeedbackRoutes } = require('./feedback');
 const { registerInviteRoutes, registerPublicInviteRoutes } = require('./invites');
 const { registerFriendRoutes } = require('./friends');
+const { registerPartyRoutes } = require('./party');
 const { createSocialHub } = require('../../social/hub');
 const { createAdmission } = require('../../admission/admission');
 
@@ -56,8 +58,11 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   if (!social) {
     const presenceOf = match && typeof match.presenceOf === 'function' ? match.presenceOf : undefined;
     const lobbyOf = match && typeof match.lobbyOf === 'function' ? match.lobbyOf : undefined;
-    social = createSocialHub({ ...(friendStore ? { store: friendStore } : {}), now, presenceOf, lobbyOf });
+    const partyOf = match && typeof match.partyOf === 'function' ? match.partyOf : undefined;
+    const partyMates = match && typeof match.partyMates === 'function' ? match.partyMates : undefined;
+    social = createSocialHub({ ...(friendStore ? { store: friendStore } : {}), now, presenceOf, lobbyOf, partyOf, partyMates });
     if (match && typeof match.onPresence === 'function') match.onPresence(social.presenceChanged);
+    if (match && typeof match.onParty === 'function') match.onParty(social.partyChanged);
   }
   router.use(requestId());
   registerPublicInviteRoutes(router, { env, now, limiter, rateLimited, ...invites });
@@ -75,6 +80,7 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   registerInviteRoutes(router, { ...deps, ...invites });
   registerFriendRoutes(router, { ...deps, social, match, ...friends, ...accounts });
   if (match) registerMatchRoutes(router, { ...deps, match, social, ...(findUser ? { findUser } : {}), ...invites, ...friends });
+  if (match) registerPartyRoutes(router, { ...deps, match, social, ...invites, ...friends, ...accounts });
   registerQueueRoutes(router, { admission, match });
   registerFeedbackRoutes(router, { ...deps, ...(feedbackStore ? { store: feedbackStore } : {}) });
 

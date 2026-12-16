@@ -1,6 +1,7 @@
 'use strict';
 // Matchmaking (spec 4.10, M4):
-//   POST   /v1/match/join     🔒🎮 {mode: quickplay|create_private|join_private|join_user, code?, invite?, friend?}
+//   POST   /v1/match/join     🔒🎮 {mode: quickplay|create_private|join_private|join_user|join_party, code?, invite?,
+//            friend?}
 //            ok {host, port, join_token, private_code?} | queued (kind lobby, or follow) | LOBBY_NOT_FOUND | LOBBY_FULL |
 //            LOBBY_WRONG_VERSION | NO_CAPACITY | UPDATE_REQUIRED | SERVER_BEHIND | MAINTENANCE (clientHeaders) |
 //            INVITE_INVALID (join_user {invite}) | ACCOUNT_REQUIRED, NOT_FRIENDS, LOBBY_INVITE_ONLY (join_user {friend})
@@ -18,6 +19,9 @@
 // invitersOf(), passed to the registry as `invitedBy`). A join that is not refused drops the friend's in-app invite to
 // the caller.
 // Exactly one of `invite` and `friend`: both or neither is VALIDATION. flags.invites governs only the link half.
+// join_party (RJ 604; Wobble Planet specs/friends.md, 2.9): a party member into their leader's lobby: AUTH_INVALID; then
+// the registry (VALIDATION while parties are off, outside a party or for its leader; LOBBY_NOT_FOUND "<name> isn't in a
+// lobby right now."; LOBBY_WRONG_VERSION; the call's held seat, a seat, the lobby wait; NO_CAPACITY). Guests may.
 // Its lobby-wait tickets are polled at /v1/queue/:ticket (queue.js), which this registry shares with admission (M6).
 // The client's protocol is its X-RJ-Wire / X-RJ-Wire-Fp headers. The join token is never logged: it is only ever in
 // a response body, and request bodies and responses are not logged.
@@ -31,7 +35,7 @@ const friendStorage = require('../../storage/friends');
 const { INVITES_OFF } = require('./invites');
 const { requireFriendsOn } = require('./friends');
 
-const MODES = ['quickplay', 'create_private', 'join_private', 'join_user'];
+const MODES = ['quickplay', 'create_private', 'join_private', 'join_user', 'join_party'];
 
 async function findUserInDb(uid) {
   const [rows] = await getDB().execute('SELECT user_id, username, is_guest FROM users WHERE user_id = ? LIMIT 1', [uid]);
@@ -66,7 +70,7 @@ function registerMatchRoutes(router, {
 
   router.post('/match/join', requireSession, route(async (req, res) => {
     const b = body(req);
-    if (!MODES.includes(b.mode)) fail('VALIDATION', { message: 'Choose quickplay, create_private, join_private or join_user.' });
+    if (!MODES.includes(b.mode)) fail('VALIDATION', { message: 'Choose quickplay, create_private, join_private, join_user or join_party.' });
     if (b.mode === 'join_private' && typeof b.code !== 'string') fail('VALIDATION', { message: 'Enter a lobby code.' });
     let friendId = null;
     if (b.mode === 'join_user') {

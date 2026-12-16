@@ -215,6 +215,24 @@ const CODES = Object.freeze({
     scope: 'request',
     action: { kind: 'dismiss' },
   },
+  // RJ 604 (parties; Wobble Planet specs/friends.md, 2.9). PARTY_FULL: POST /v1/party/join into a party of 4.
+  PARTY_FULL: {
+    status: 409,
+    channels: ['http'],
+    message: 'That party is full (4 pilots).',
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // POST /v1/party/join into a party where someone has a block either way with the caller (it names no one).
+  PARTY_UNAVAILABLE: {
+    status: 403,
+    channels: ['http'],
+    message: "You can't join that party.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
   INTERNAL: {
     status: 500,
     channels: ['http'],

@@ -5,7 +5,7 @@
 //   POST   /v1/friends/requests/:user_id/decline 🔒 {}                      -> {}
 //   DELETE /v1/friends/:user_id                 🔒                          -> {}
 //   POST   /v1/friends/:user_id/invite          🔒 {}                       -> {invite: {id, expires_in}}
-//   GET    /v1/me/social?since=&wait=           🔒                          -> the view (social/hub.js), held up to 25 s
+//   GET    /v1/me/social?since=&wait=&party=1   🔒                          -> the view (social/hub.js), held up to 25 s
 //   POST   /v1/blocks                           🔒 {user_id, kind: "mute" | "block"} -> {}
 //   DELETE /v1/blocks/:user_id                  🔒                          -> {}
 //   GET    /v1/me/blocks                        🔒                          -> {blocked: [{user_id, username, kind}]}
@@ -35,6 +35,12 @@
 //   room and still stops a client that polls without holding. `since` longer than 64 characters counts as none; `wait`
 //   is whole seconds, capped at 25 (anything else is 0). A poll whose client goes away while held is answered with
 //   nothing and forgotten (the response's close).
+// - Parties (RJ 604; specs/friends.md, 2.9): a poll with party=1 (exactly "1") gets the view with `party`, and a guest
+//   sending it gets the view (empty friend lists, their blocks, the party) instead of ACCOUNT_REQUIRED; without it,
+//   everything is as before. Every poll tells the registry (notePoll): a party member is seen, their app's protocol is
+//   its X-RJ-Wire / X-RJ-Wire-Fp, and party=1 marks the app as one with parties for a follow window. A block between two
+//   members of one party takes the blocker out of it (the blocked one, when the blocker leads); the end of a friendship
+//   takes out a member who joined by the other's in-app invite (registry.partyBlock / partyUnfriend).
 // Every write tells the hub whose views changed, after the database has the change.
 
 const { fail, sendOk } = require('../../contract/envelope');
@@ -151,7 +157,10 @@ function registerFriendRoutes(router, {
       // Gap-fill: the pair's in-app invites go with the friendship, and the follows join_user {friend} made between
       // them (neither could be followed any more); a follow from an invite link stands, as the link does.
       social.pairEnded(me.user_id, other);
-      if (match) await match.dropFollowsBetween(me.user_id, other, { friendOnly: true });
+      if (match) {
+        await match.dropFollowsBetween(me.user_id, other, { friendOnly: true });
+        await match.partyUnfriend(me.user_id, other);
+      }
     }
     sendOk(res, {});
   }));
@@ -189,11 +198,16 @@ function registerFriendRoutes(router, {
     res.on('close', onClose);
     if (req.socket && req.socket.destroyed) gone.abort();
     try {
-      const me = await friendAccount(req);
+      const party = req.query.party === '1';
+      const me = await (party ? account(req) : friendAccount(req));
       rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
       const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
       if (gone.signal.aborted) return;
-      const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal });
+      if (match) {
+        const c = req.rjClient;
+        match.notePoll(me.user_id, { wire: c.wire, fp: c.fp, party, uname: me.username, guest: me.guest });
+      }
+      const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal, party });
       if (data === null || gone.signal.aborted) return;
       sendOk(res, data);
     } finally {
@@ -218,7 +232,10 @@ function registerFriendRoutes(router, {
     if (r.error) fail('VALIDATION', { message: NOT_YOURSELF });
     if (b.kind === 'block') {
       social.pairEnded(me.user_id, other);
-      if (match) await match.dropFollowsBetween(me.user_id, other);
+      if (match) {
+        await match.dropFollowsBetween(me.user_id, other);
+        await match.partyBlock(me.user_id, other);
+      }
     } else {
       social.changed([me.user_id]);
     }

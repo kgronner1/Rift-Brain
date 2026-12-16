@@ -103,7 +103,11 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
     if (await accounts.deleteUser(uid)) log.info(`[account] user ${uid} deleted`);
     // The hub first: its friends' held polls then read the database again before the seat's going could answer them.
     if (social) social.userDeleted(uid);
-    if (match) await match.releasePlayer(uid);
+    if (match) {
+      await match.releasePlayer(uid);
+      // RJ 604: a deleted account leaves its party (a leader's ends).
+      if (typeof match.leaveParty === 'function') await match.leaveParty(uid, 'account deleted');
+    }
     sendOk(res, {});
   }));
 
