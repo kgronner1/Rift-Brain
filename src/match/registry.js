@@ -888,7 +888,7 @@ function createMatchRegistry({
   // flags end it: spec 2.9, a party that goes with no party_exit).
   function endParty(party, why, exits = true) {
     for (const m of party.members.values()) dropHeld(party, m);
-    for (const m of parties.end(party)) if (exits) parties.setExit(m.uid, 'ended');
+    for (const m of parties.end(party)) if (exits && parties.saw(m)) parties.setExit(m.uid, 'ended');
     logger.info(`[party] ${party.id} ended: ${why}`);
   }
 
@@ -901,8 +901,8 @@ function createMatchRegistry({
     if (!party) return false;
     dropHeld(party, party.members.get(uid));
     const led = party.leader === uid;
-    parties.remove(uid);
-    if (exit) parties.setExit(uid, exit.reason, exit.by);
+    const gone = parties.remove(uid);
+    if (exit && parties.saw(gone)) parties.setExit(uid, exit.reason, exit.by);
     logger.info(`[party] ${party.id}: ${uid} left (${why})`);
     if (party.members.size < 2) {
       endParty(party, 'one member left');

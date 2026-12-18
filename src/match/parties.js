@@ -19,10 +19,10 @@
 //   from it for ONLINE_MS (no poll received: holding a seat is not hearing from it). Gap-fill: joining a party counts as
 //   hearing from the joiner's app (a guest who opens a link joins before their first poll, and is not away for it), and
 //   ends any away mark it had. A member is away since their away mark, else since the last time the brain heard from
-//   them (the away kick's clock).
+//   them, and never since before they joined (the away kick's clock).
 // - party_exit (spec 2.9, "The view"): why a player's last party ended for them, when it was not their own leave:
 //   {reason: inactive | kicked | removed | ended, by?, at}, kept EXIT_MS. Joining a party, or leaving one by their own
-//   hand, forgets it.
+//   hand, forgets it. A member who never saw their party (saw()) gets none.
 
 const MAX_MEMBERS = 4;
 // The social hub's ONLINE_MS (spec 2.2): an app that polled this recently is online, and a member whose app has not is
@@ -144,10 +144,24 @@ function createParties({ now, windowMs, newId }) {
     return (!!a && a.awayAt !== null) || now() - heardAt(uid) >= ONLINE_MS;
   }
 
-  // Since when away member <uid> is away: their away mark, else the last time the brain heard from them.
+  // Since when away member <uid> is away: their away mark, else the last time the brain heard from them -- never before
+  // they joined the party (gap-fill, the review of 2026-12-17): the leader a party is made around may have been in the
+  // background for minutes (a link shared from another app), and has the whole away kick from the party's making.
   function awaySince(uid) {
     const a = apps.get(uid);
-    return a && a.awayAt !== null ? a.awayAt : heardAt(uid);
+    const since = a && a.awayAt !== null ? a.awayAt : heardAt(uid);
+    const m = member(uid);
+    return m ? Math.max(since, m.joinedAt) : since;
+  }
+
+  // Whether member <m> has seen their party: they joined it by their own call (party/join answered it), or their app
+  // has polled since they joined (the leader a party was made around may never have). One who never saw it is told
+  // nothing when it ends for them: no party_exit (gap-fill, the review of 2026-12-17).
+  function saw(m) {
+    if (!m) return false;
+    if (m.via !== 'leader') return true;
+    const a = apps.get(m.uid);
+    return !!a && a.polledAt >= m.joinedAt;
   }
 
   // --- membership --------------------------------------------------------------------------------------------------
@@ -256,8 +270,8 @@ function createParties({ now, windowMs, newId }) {
   }
 
   return {
-    of, member, ledBy, bySlot, notePoll, noteCall, markAway, capable, protocolOf, heardAt, away, awaySince, create, add,
-    remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
+    of, member, ledBy, bySlot, notePoll, noteCall, markAway, capable, protocolOf, heardAt, away, awaySince, saw, create,
+    add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
     all() { return parties.values(); },
     get size() { return parties.size; },
     // Tests and diagnostics.

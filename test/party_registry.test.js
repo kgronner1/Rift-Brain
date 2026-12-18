@@ -820,3 +820,38 @@ test('the guest cull passes a guest in a party by (holds()), and culls them once
   assert.deepEqual(await cull.sweep(), { culled: 1, held: 0 });
   assert.deepEqual(deleted, [guest.uid]);
 });
+
+// --- the review of 2026-12-17 ---------------------------------------------------------------------------------------
+
+test('a party made around an inviter long in the background: their away kick counts from its making, not from their last poll; one who never saw it gets no party_exit', async () => {
+  const m = makeRegistry();
+  const [inviter, guest, other] = [player({ uname: 'Nova' }), player(), player()];
+  polled(m, inviter);
+  m.advance(3 * 60 * 1000);
+  assert.equal((await accept(m, guest, inviter)).result, 'ok');
+  assert.equal(view(m, guest.uid).members.find((x) => x.user_id === inviter.uid).away, true, 'away from its making');
+  await m.reg.sweep();
+  assert.ok(m.reg.parties.of(guest.uid), 'not kicked at the next sweep');
+  await later(m, DEFAULT_AWAY_KICK_SEC * 1000 - 1000, guest);
+  assert.ok(m.reg.parties.of(guest.uid), 'the inviter has the whole kick from the party\'s making');
+  await later(m, 1000, guest);
+  assert.equal(m.reg.parties.of(guest.uid), null, 'then kicked');
+  assert.equal(m.reg.partyExitOf(inviter.uid), null, 'the inviter never polled since: no party_exit');
+  assert.equal(m.reg.partyExitOf(guest.uid).reason, 'ended');
+
+  // An inviter who polled once since its making saw it: `inactive` as anyone.
+  polled(m, inviter);
+  m.advance(5 * 60 * 1000);
+  assert.equal((await accept(m, other, inviter)).result, 'ok');
+  polled(m, inviter);
+  await later(m, DEFAULT_AWAY_KICK_SEC * 1000, other);
+  assert.deepEqual([m.reg.partyExitOf(inviter.uid).reason, m.reg.partyExitOf(other.uid).reason], ['inactive', 'ended']);
+
+  // The leader who never saw the party is told nothing when it ends without them either (the last member's leave).
+  const [x, y] = [player(), player()];
+  polled(m, x);
+  m.advance(60 * 1000);
+  assert.equal((await accept(m, y, x)).result, 'ok');
+  await m.reg.leaveParty(y.uid);
+  assert.deepEqual([m.reg.partyExitOf(x.uid), m.reg.partyExitOf(y.uid)], [null, null]);
+});
