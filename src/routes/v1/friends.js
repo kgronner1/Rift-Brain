@@ -37,10 +37,11 @@
 //   nothing and forgotten (the response's close).
 // - Parties (RJ 604; specs/friends.md, 2.9): a poll with party=1 (exactly "1") gets the view with `party`, and a guest
 //   sending it gets the view (empty friend lists, their blocks, the party) instead of ACCOUNT_REQUIRED; without it,
-//   everything is as before. Every poll tells the registry (notePoll): a party member is seen, their app's protocol is
-//   its X-RJ-Wire / X-RJ-Wire-Fp, and party=1 marks the app as one with parties for a follow window. A block between two
-//   members of one party takes the blocker out of it (the blocked one, when the blocker leads); the end of a friendship
-//   takes out a member who joined by the other's in-app invite (registry.partyBlock / partyUnfriend).
+//   everything is as before. Every poll tells the registry (notePoll): a party member's app is heard from (its away
+//   mark ends), its protocol is its X-RJ-Wire / X-RJ-Wire-Fp, and party=1 marks the app as one with parties for a
+//   follow window. A block between two members of one party takes the blocker out of it (the blocked one, when the
+//   blocker leads); the end of a friendship takes out a member who joined by the other's in-app invite
+//   (registry.partyBlock / partyUnfriend; `removed`).
 // Every write tells the hub whose views changed, after the database has the change.
 
 const { fail, sendOk } = require('../../contract/envelope');

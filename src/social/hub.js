@@ -31,10 +31,12 @@
 //   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
 // - Parties (RJ 604, spec 2.9): a poll with party=1 (`party: true` here) gets the view with `party`, the match registry's
 //   partyOf() with each member's presence (as a friend's, but seen by every member, friends or not) and the call's
-//   expiresAt as `expires_in`; null outside one. Its hash covers the party but not the call's expires_in, which counts
-//   down. A poll without party=1 is exactly as before: no `party`, the same version. What wakes a held party poll, beside
-//   the above: partyChanged(uids) (the registry's onParty: a member joining or leaving, a call made or ended, a name or
-//   a protocol), and a party mate's presence (presenceChanged, through partyMates()).
+//   expiresAt as `expires_in`; null outside one. While it is null, `party_exit` (the registry's partyExitOf(): why the
+//   viewer's last party ended for them, for 10 min) when there is one. The hash covers both but not the call's
+//   expires_in, which counts down. A poll without party=1 is exactly as before: no `party`, no `party_exit`, the same
+//   version. What wakes a held party poll, beside the above: partyChanged(uids) (the registry's onParty: a member
+//   joining or leaving, the lead, away, with_leader, the party's lobby and its free seats, a call made or ended, a name,
+//   a party_exit set or lapsing), and a party mate's presence (presenceChanged, through partyMates()).
 // Every clock is `now()`, and every timer goes through `timers`, so tests drive both.
 
 const crypto = require('crypto');
@@ -79,11 +81,12 @@ function idsOf(rows) {
 }
 
 // store: {socialRows(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
-// seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it | null, and
-// partyMates: uid -> the uids in their party | null (RJ 604); all the match registry's.
+// seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it | null,
+// partyExitOf: uid -> their party_exit | null, and partyMates: uid -> the uids in their party | null (RJ 604); all the
+// match registry's.
 function createSocialHub({
-  store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyMates = () => null,
-  now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
+  store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyExitOf = () => null,
+  partyMates = () => null, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
   const held = new Map(); // uid -> {uid, since, rows, ids, readGen, party, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
@@ -133,14 +136,17 @@ function createSocialHub({
     return entry;
   }
 
-  // RJ 604: user <uid>'s party as their view shows it ({shown}, or null outside one), and what of it the version hashes
-  // ({hashed}: all but the call's expires_in).
+  // RJ 604: user <uid>'s party as their view shows it ({shown}, or null outside one; exit, their party_exit while it is
+  // null, or null), and what of it the version hashes ({hashed}: all but the call's expires_in).
   function partyEntry(uid) {
     const p = partyOf(uid);
-    if (!p) return { shown: null, hashed: null };
+    if (!p) {
+      const exit = partyExitOf(uid);
+      return { shown: null, hashed: exit ? { exit } : null, exit: exit || null };
+    }
     const members = p.members.map((m) => ({
       user_id: m.user_id, username: m.username, slot: m.slot, presence: presence(m.user_id), guest: m.guest,
-      with_leader: m.with_leader, other_version: m.other_version,
+      with_leader: m.with_leader, away: m.away,
     }));
     const shown = { id: p.id, leader: p.leader, members };
     if (p.lobby) shown.lobby = p.lobby;
@@ -149,7 +155,7 @@ function createSocialHub({
       shown.call = { ref: p.call.ref, expires_in: Math.max(1, Math.ceil((p.call.expiresAt - now()) / 1000)) };
       hashed.call = { ref: p.call.ref };
     }
-    return { shown, hashed };
+    return { shown, hashed, exit: null };
   }
 
   // party (RJ 604): the poll sent party=1; only then does the view carry `party` (and its hash cover it).
@@ -172,7 +178,10 @@ function createSocialHub({
         id: i.id, from: { user_id: i.from, username: i.fromName }, expires_in: Math.max(1, Math.ceil((i.expiresAt - t) / 1000)),
       })),
     };
-    if (pe) view.party = pe.shown;
+    if (pe) {
+      view.party = pe.shown;
+      if (pe.exit) view.party_exit = pe.exit;
+    }
     return view;
   }
 
@@ -242,9 +251,9 @@ function createSocialHub({
   }
 
   // GET /v1/me/social for account <uid>. Resolves the answer's data ({version, poll_after_ms, friends, incoming,
-  // outgoing, blocked, invites}, and with party (RJ 604: the poll's party=1) `party`), or null when `signal` aborted
-  // while it was held (the client went away). waitSec: the client's `wait` (clamped here). Rejects when the database
-  // read fails.
+  // outgoing, blocked, invites}, and with party (RJ 604: the poll's party=1) `party`, and `party_exit` when there is
+  // one), or null when `signal` aborted while it was held (the client went away). waitSec: the client's `wait` (clamped
+  // here). Rejects when the database read fails.
   async function poll(uid, { since = null, waitSec = 0, signal = null, party = false } = {}) {
     // Gone before it began: it neither counts as activity nor takes the account's held poll from another device.
     if (signal && signal.aborted) return null;
@@ -305,12 +314,17 @@ function createSocialHub({
     return !!mates && mates.some((m) => set.has(m));
   }
 
-  // RJ 604: these players' party views may have changed (the registry's onParty): their held party polls look again.
+  // RJ 604: these players' party views may have changed (the registry's onParty): their held party polls look again, a
+  // microtask later, so that a poll the registry heard first (the route's notePoll, just before poll() here) is seen by
+  // the hub too, and its mates' views wake once with its presence and its away together.
   function partyChanged(uids) {
-    for (const uid of new Set(uids)) {
-      const e = held.get(uid);
-      if (e && e.party) answerIfMoved(e);
-    }
+    const set = new Set(uids);
+    queueMicrotask(() => {
+      for (const uid of set) {
+        const e = held.get(uid);
+        if (e && e.party) answerIfMoved(e);
+      }
+    });
   }
 
   // RJ 604: user <uid>'s party as their view shows it (POST /v1/party/join's answer), or null.

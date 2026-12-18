@@ -1,8 +1,9 @@
 'use strict';
 // RJ 604 stage 1 end to end over the real stores (Wobble Planet specs/friends.md, 2.9): friendships, blocks, invite
 // links and accounts read by POST /v1/party/join from a database built from migrations/; the party in the long-poll
-// (a guest's too); join_party; PARTY_UNAVAILABLE from a real block; unfriending and an account's delete taking members
-// out. Runs only with RJ_TEST_DB set (see migrate.db.test.js); this file uses its own database, <name>_parties.
+// (a guest's too); join_party; PARTY_UNAVAILABLE from a real block; away and PARTY_AWAY; KICK; unfriending and an
+// account's delete taking members out, with each party_exit. Runs only with RJ_TEST_DB set (see migrate.db.test.js);
+// this file uses its own database, <name>_parties.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { migrate } = require('../src/migrate');
@@ -47,7 +48,8 @@ test.before(async () => {
   remote._set(ctx.m.view);
   ctx.social = createSocialHub({
     presenceOf: ctx.m.reg.presenceOf, lobbyOf: ctx.m.reg.lobbyOf, partyOf: ctx.m.reg.partyOf,
-    partyMates: ctx.m.reg.partyMates, now: () => ctx.m.clock.t, logger: quietLogger(), epoch: 'db',
+    partyExitOf: ctx.m.reg.partyExitOf, partyMates: ctx.m.reg.partyMates, now: () => ctx.m.clock.t,
+    logger: quietLogger(), epoch: 'db',
   });
   ctx.m.reg.onPresence(ctx.social.presenceChanged);
   ctx.m.reg.onParty(ctx.social.partyChanged);
@@ -101,8 +103,8 @@ const data = (r) => {
 };
 const poll = async (uid) => data(await call('GET', '/v1/me/social?party=1', uid));
 
-test('a party over the real stores: an in-app invite and a link (a guest), the long-poll, join_party, a block, an unfriend, a delete', { skip }, async () => {
-  const [lead, friend, stranger] = [await user('lead'), await user('friend'), await user('stranger')];
+test('a party over the real stores: an in-app invite and a link (a guest), the long-poll, join_party, a block, away, a kick, an unfriend, a delete', { skip }, async () => {
+  const [lead, friend, stranger, extra] = [await user('lead'), await user('friend'), await user('stranger'), await user('extra')];
   const guest = await user('guest', { guest: true });
   const uname = async (uid) => (await getDB().query('SELECT username FROM users WHERE user_id = ?', [uid]))[0][0].username;
 
@@ -142,13 +144,30 @@ test('a party over the real stores: an in-app invite and a link (a guest), the l
   const tok = verify(j.join_token, { keyHex: JOIN_KEY, typ: 'j', env: 'dev', nowSec: Math.floor(ctx.m.clock.t / 1000) });
   assert.equal(tok.payload.lobby, lobby.id);
 
-  // The friend unfriends the leader: they came by the leader's in-app invite, so they leave. The guest came by a link.
+  // The guest's app goes away: the leader's next join is PARTY_AWAY until the guest polls again.
+  assert.deepEqual(data(await call('POST', '/v1/party/away', guest, {})), {});
+  assert.deepEqual((await poll(lead)).party.members.map((m) => m.away), [false, false, true]);
+  const pa = await call('POST', '/v1/match/join', lead, { mode: 'create_private' });
+  assert.deepEqual([pa.status, pa.body.error.code], [409, 'PARTY_AWAY']);
+  await poll(guest);
+
+  // A fourth joins by the link (a seat held for them at once) and the leader kicks them: party_exit, kicked by name.
+  await poll(extra);
+  assert.equal(data(await call('POST', '/v1/party/join', extra, { invite: id })).party.call.ref, lobby.ref);
+  assert.deepEqual(data(await call('POST', '/v1/party/kick', lead, { user_id: extra })).party.members.map((m) => m.user_id), [lead, friend, guest]);
+  const kv = await poll(extra);
+  assert.deepEqual([kv.party, kv.party_exit.reason, kv.party_exit.by], [null, 'kicked', await uname(lead)]);
+
+  // The friend unfriends the leader: they came by the leader's in-app invite, so they leave (`removed`). The guest
+  // came by a link.
   data(await call('DELETE', `/v1/friends/${lead}`, friend));
   assert.deepEqual((await poll(lead)).party.members.map((m) => m.user_id), [lead, guest]);
-  assert.equal((await poll(friend)).party, null);
+  const fv = await poll(friend);
+  assert.deepEqual([fv.party, fv.party_exit.reason], [null, 'removed']);
 
-  // The guest's account is deleted: the party, left with its leader, ends.
+  // The guest's account is deleted: the party, left with its leader, ends (`ended` for the leader).
   data(await call('DELETE', '/v1/me', guest, {}));
-  assert.equal((await poll(lead)).party, null);
+  const lv = await poll(lead);
+  assert.deepEqual([lv.party, lv.party_exit.reason], [null, 'ended']);
   assert.equal(ctx.m.reg.parties.size, 0);
 });

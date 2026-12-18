@@ -1,10 +1,12 @@
 'use strict';
 // RJ 604 stage 1 over HTTP with no database (Wobble Planet specs/friends.md, 2.9): POST /v1/party/join's checks in
-// order ({friend} and {invite}), its answers ({party} as the view's, {party: null}) and the in-app invite it drops;
-// its reads outside the registry's lock and again after the join (a block racing it); POST /v1/party/leave;
-// GET /v1/me/social?party=1 (a guest's view, the party, a held poll woken for a non-friend);
-// join_party through /v1/match/join; and a block, an unfriend and an account deletion taking members out. The stores
-// are test fakes (friends_fixture.js and an invite store); parties.db.test.js drives the real ones.
+// order ({friend} and {invite}), its answers ({party} as the view's, {party: null}) and the in-app invites it drops
+// (only on a join that succeeds); PARTY_OTHER_VERSION's message, action and details.update; PARTY_MATCH_FULL; its reads
+// outside the registry's lock and again after the join (a block racing it); POST /v1/party/leave, kick, return and
+// away; GET /v1/me/social?party=1 (a guest's view, the party, party_exit, a held poll woken for a non-friend);
+// join_party, PARTY_AWAY and a party's LOBBY_FULL through /v1/match/join; and a block, an unfriend and an account
+// deletion taking members out. The stores are test fakes (friends_fixture.js and an invite store); parties.db.test.js
+// drives the real ones.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createPublicApp } = require('../src/app');
@@ -79,7 +81,7 @@ async function start(t, { flags = {} } = {}) {
   const timers = fakeTimers(m.clock);
   const social = createSocialHub({
     store: friends, now, presenceOf: m.reg.presenceOf, lobbyOf: m.reg.lobbyOf, partyOf: m.reg.partyOf,
-    partyMates: m.reg.partyMates, timers, logger, epoch: 'test',
+    partyExitOf: m.reg.partyExitOf, partyMates: m.reg.partyMates, timers, logger, epoch: 'test',
   });
   m.reg.onPresence(social.presenceChanged);
   m.reg.onParty(social.partyChanged);
@@ -111,9 +113,13 @@ async function start(t, { flags = {} } = {}) {
   const poll = (uid, query = '?party=1', hdr = {}) => call('GET', `/v1/me/social${query}`, { uid, hdr });
   const join = (uid, b) => call('POST', '/v1/party/join', { uid, body: b });
   const leave = (uid) => call('POST', '/v1/party/leave', { uid, body: {} });
+  const kick = (uid, target) => call('POST', '/v1/party/kick', { uid, body: { user_id: target } });
+  const back = (uid) => call('POST', '/v1/party/return', { uid, body: {} });
+  const away = (uid) => call('POST', '/v1/party/away', { uid, body: {} });
+  const matchJoin = (uid, b) => call('POST', '/v1/match/join', { uid, body: b });
   const mint = async (uid) => ok(await call('POST', '/v1/me/invites', { uid })).invite.id;
   const inviteFriend = async (from, to) => ok(await call('POST', `/v1/friends/${to}/invite`, { uid: from }));
-  return { ...m, call, poll, join, leave, mint, inviteFriend, friends, invites, social };
+  return { ...m, call, poll, join, leave, kick, back, away, matchJoin, mint, inviteFriend, friends, invites, social };
 }
 
 function assertError(r, code, { message } = {}) {
@@ -180,8 +186,8 @@ test('party/join {friend}: {party} as the view shows it; 7 leads, the invite is 
     id: s.reg.parties.of(7).id,
     leader: 7,
     members: [
-      { user_id: 7, username: 'nova', slot: 1, presence: 'online', guest: false, with_leader: false, other_version: false },
-      { user_id: 8, username: 'vega', slot: 2, presence: 'online', guest: false, with_leader: false, other_version: false },
+      { user_id: 7, username: 'nova', slot: 1, presence: 'online', guest: false, with_leader: false, away: false },
+      { user_id: 8, username: 'vega', slot: 2, presence: 'online', guest: false, with_leader: false, away: false },
     ],
   });
   assert.deepEqual(s.social.invitersOf(8), [], 'joining drops the friend\'s in-app invite');
@@ -206,6 +212,13 @@ test('party/join {invite}: VALIDATION while invites are off; INVITE_INVALID (unk
   const d = ok(await s.join(21, { invite: id }));
   assert.deepEqual(d.party.members.map((x) => [x.user_id, x.username, x.slot, x.guest]), [[20, 'Pilot-2020', 1, true], [21, 'Pilot-2121', 2, true]]);
   assert.equal(s.reg.parties.member(21).via, 'link');
+
+  // A join by a link drops the inviter's in-app invites to the joiner too (gap-fill); the link itself stays usable.
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  await s.inviteFriend(7, 8);
+  ok(await s.join(8, { invite: await s.mint(7) }));
+  assert.deepEqual(s.social.invitersOf(8), []);
 });
 
 test('party/join: PARTY_UNAVAILABLE for a block either way with any member (naming no one), PARTY_FULL at 4, both after the inviter\'s checks', async (t) => {
@@ -320,7 +333,7 @@ test('GET /v1/me/social?party=1: a guest gets the view (party null outside one) 
   assertError(await s.poll(20), 'VALIDATION', { message: 'Friends are off right now.' });
 });
 
-test('a held poll of a guest member wakes when a stranger joins the party; the poll\'s headers are their protocol (other_version)', async (t) => {
+test('a held poll of a guest member wakes when a stranger joins the party; PARTY_OTHER_VERSION from the joiner\'s headers says who updates, naming the inviter', async (t) => {
   const s = await start(t);
   ok(await s.poll(7));
   const id = await s.mint(7);
@@ -330,10 +343,111 @@ test('a held poll of a guest member wakes when a stranger joins the party; the p
   const held = s.poll(20, `?party=1&since=${encodeURIComponent(v)}&wait=25`).then((r) => { answered = r; });
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(answered, null, 'held');
-  ok(await s.call('POST', '/v1/party/join', { uid: 9, body: { invite: id }, hdr: { 'X-RJ-Wire-Fp': FP_B } }));
+  ok(await s.call('POST', '/v1/party/join', { uid: 9, body: { invite: id } }));
   await held;
-  const p = ok(answered).party;
-  assert.deepEqual(p.members.map((x) => [x.user_id, x.other_version]), [[7, false], [20, false], [9, true]]);
+  assert.deepEqual(ok(answered).party.members.map((x) => x.user_id), [7, 20, 9]);
+
+  const cases = [
+    [{ 'X-RJ-Wire': '16' }, "Update Rift Jumpers to join nova's party.", 'you', { kind: 'open_store', label: 'Update' }],
+    [{ 'X-RJ-Wire': '18' }, 'nova needs to update Rift Jumpers first.', 'them', { kind: 'dismiss' }],
+    [{ 'X-RJ-Wire-Fp': FP_B }, 'You and nova are on different builds of Rift Jumpers.', 'both', { kind: 'dismiss' }],
+  ];
+  for (const [hdr, message, update, action] of cases) {
+    const r = await s.call('POST', '/v1/party/join', { uid: 10, body: { invite: id }, hdr });
+    assert.deepEqual([r.status, r.body.error.code, r.body.error.message, r.body.error.details, r.body.error.action],
+      [409, 'PARTY_OTHER_VERSION', message, { update }, action], update);
+  }
+  assert.equal(s.reg.parties.of(10), null);
+});
+
+test('PARTY_MATCH_FULL: the party\'s lobby has no seat for the joiner -- 409 naming the leader; the friend\'s in-app invite stays live; a seat opening lets the same invite through', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 11);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  for (const uid of [8, 9]) ok(await s.join(uid, { invite: id }));
+  const q = await s.matchJoin(7, { mode: 'quickplay' });
+  assert.equal(q.body.result, 'queued');
+  const lobby = [...s.reg.lobbies.values()][0];
+  await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 1 }));
+  await s.inviteFriend(7, 11);
+  const r = await s.join(11, { friend: 7 });
+  assertError(r, 'PARTY_MATCH_FULL', { message: "nova's match is full. Try again when a seat opens." });
+  assert.equal(r.status, 409);
+  assert.deepEqual(s.social.invitersOf(11), [7], 'the invite stays live');
+  await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 0 }));
+  const d = ok(await s.join(11, { friend: 7 }));
+  assert.equal(d.party.call.ref, lobby.ref, 'in, with a held seat at once');
+  assert.deepEqual(s.social.invitersOf(11), []);
+});
+
+test('POST /v1/party/kick: VALIDATION (a bad user_id, not the leader, not a member, flags off); ok {party} without them; their poll shows party_exit kicked by the leader', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  for (const uid of [8, 9]) ok(await s.join(uid, { invite: id }));
+  assertError(await s.call('POST', '/v1/party/kick', { uid: 0, body: { user_id: 8 } }), 'AUTH_REQUIRED');
+  for (const b of [{}, { user_id: 'x' }, { user_id: 0 }]) assertError(await s.call('POST', '/v1/party/kick', { uid: 7, body: b }), 'VALIDATION');
+  assertError(await s.kick(8, 9), 'VALIDATION', { message: "You don't lead a party." });
+  assertError(await s.kick(7, 7), 'VALIDATION', { message: "That pilot isn't in your party." });
+  assertError(await s.kick(7, 10), 'VALIDATION', { message: "That pilot isn't in your party." });
+  const d = ok(await s.kick(7, 8));
+  assert.deepEqual(d.party.members.map((x) => x.user_id), [7, 9]);
+  const v = ok(await s.poll(8));
+  assert.deepEqual([v.party, v.party_exit], [null, { reason: 'kicked', by: 'nova', at: Math.floor(s.clock.t / 1000) }]);
+  assert.deepEqual(ok(await s.kick(7, 9)), { party: null }, 'a party of one ended');
+  assert.deepEqual(ok(await s.poll(7)).party_exit, { reason: 'ended', at: Math.floor(s.clock.t / 1000) });
+  s.view.flags.parties = false;
+  assertError(await s.kick(7, 9), 'VALIDATION', { message: 'Parties are off right now.' });
+});
+
+test('POST /v1/party/return: VALIDATION but for the leader (and while off); ok {party} out of its lobby; join_party then finds no lobby', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  ok(await s.join(8, { invite: await s.mint(7) }));
+  assertError(await s.back(8), 'VALIDATION', { message: "You don't lead a party." });
+  await s.matchJoin(7, { mode: 'quickplay' });
+  const lobby = [...s.reg.lobbies.values()][0];
+  await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
+  assert.equal(ok(await s.poll(8)).party.call.ref, lobby.ref);
+  const d = ok(await s.back(7));
+  assert.deepEqual(['lobby' in d.party, d.party.members.map((x) => x.with_leader)], [false, [false, false]]);
+  assert.equal('call' in ok(await s.poll(8)).party, false);
+  assertError(await s.matchJoin(8, { mode: 'join_party' }), 'LOBBY_NOT_FOUND', { message: "nova isn't in a lobby right now." });
+  s.view.flags.parties = false;
+  assertError(await s.back(7), 'VALIDATION', { message: 'Parties are off right now.' });
+});
+
+test('POST /v1/party/away: ok {} always (in no party, flags off, never limited); mates\' views show away until the next poll; the leader\'s match/join is PARTY_AWAY meanwhile', async (t) => {
+  const s = await start(t);
+  assert.deepEqual(ok(await s.away(9)), {}, 'in no party');
+  ok(await s.poll(7));
+  ok(await s.join(8, { invite: await s.mint(7) }));
+  for (let i = 0; i < 50; i++) assert.deepEqual(ok(await s.away(8)), {});
+  assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.away), [false, true]);
+  const r = await s.matchJoin(7, { mode: 'quickplay' });
+  assertError(r, 'PARTY_AWAY', { message: "Can't start or join a match with party members away." });
+  assert.equal(r.status, 409);
+  assert.equal(s.reg.lobbies.size, 0, 'nothing spawned');
+  ok(await s.poll(8));
+  assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.away), [false, false]);
+  assert.equal((await s.matchJoin(7, { mode: 'quickplay' })).body.result, 'queued');
+  s.view.flags.parties = false;
+  assert.deepEqual(ok(await s.away(8)), {});
+  assertError(await s.call('POST', '/v1/party/away', { uid: 0, body: {} }), 'AUTH_REQUIRED');
+});
+
+test('a leader\'s join_private into a lobby without a seat per member: LOBBY_FULL "That lobby doesn\'t have room for your party."', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  for (const uid of [8, 9]) ok(await s.join(uid, { invite: await s.mint(7) }));
+  const host = await s.matchJoin(10, { mode: 'create_private' });
+  assert.equal(host.body.result, 'queued');
+  const lobby = [...s.reg.lobbies.values()][0];
+  await s.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME', { bots: 1 }), join_policy: 'friends' });
+  assertError(await s.matchJoin(7, { mode: 'join_private', code: lobby.privateCode }), 'LOBBY_FULL',
+    { message: "That lobby doesn't have room for your party." });
 });
 
 test('join_party over /v1/match/join: VALIDATION outside a party; the leader quickplays, the member\'s view has the call, join_party takes it', async (t) => {
@@ -353,7 +467,7 @@ test('join_party over /v1/match/join: VALIDATION outside a party; the leader qui
   await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
   const v = ok(await s.poll(8));
   assert.deepEqual(v.party.call, { ref: lobby.ref, expires_in: ADMITTED_HOLD_MS / 1000 });
-  assert.equal(v.party.lobby.players, 2);
+  assert.deepEqual([v.party.lobby.players, v.party.lobby.free], [2, 2]);
   const d = ok(await s.call('POST', '/v1/match/join', { uid: 8, body: { mode: 'join_party' } }));
   const tok = verify(d.join_token, { keyHex: JOIN_KEY, typ: 'j', env: 'dev', nowSec: Math.floor(s.clock.t / 1000) });
   assert.ok(tok.ok);
@@ -392,14 +506,17 @@ test('unfriending over DELETE /v1/friends/:id takes out a member who came by tha
   assert.ok(s.reg.parties.of(7));
 });
 
-test('DELETE /v1/me: a member leaves; a leader\'s party ends', async (t) => {
+test('DELETE /v1/me: a member leaves; a leader\'s passes the lead; a party left with one ends', async (t) => {
   const s = await start(t);
   ok(await s.poll(7));
   const id = await s.mint(7);
-  for (const uid of [8, 20]) ok(await s.join(uid, { invite: id }));
+  for (const uid of [8, 9, 20]) ok(await s.join(uid, { invite: id }));
   ok(await s.call('DELETE', '/v1/me', { uid: 20, body: {} }));
-  assert.deepEqual([...s.reg.parties.of(7).members.keys()].sort(), [7, 8]);
+  assert.deepEqual([...s.reg.parties.of(7).members.keys()].sort(), [7, 8, 9]);
   ok(await s.call('DELETE', '/v1/me', { uid: 7, body: { password: 'pw' } }));
+  assert.deepEqual([s.reg.parties.of(8).leader, [...s.reg.parties.of(8).members.keys()]], [8, [8, 9]]);
+  ok(await s.call('DELETE', '/v1/me', { uid: 8, body: { password: 'pw' } }));
   assert.equal(s.reg.parties.size, 0);
+  assert.equal(ok(await s.poll(9)).party_exit.reason, 'ended');
   await tick();
 });

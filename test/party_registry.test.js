@@ -1,19 +1,21 @@
 'use strict';
-// RJ 604 stage 1, parties in the lobby registry over a fake box (Wobble Planet specs/friends.md, 2.9): joining (the
-// inviter's party, made with the inviter leading; {party: null} for an app without parties; PARTY_FULL; `joined`;
-// another party's invite), the call (a held seat in slot order, once per lobby, only seatable with room, only on the
-// lobby's protocol and while the app is online, not where the member is until join_party takes it, never a second seat
-// for a member waiting there already), Quickplay's count, INVITE ONLY (a held seat is nobody there), join_party's
-// outcomes and its lobby wait following the leader (every wait moved before anyone is seated, an admitted one too, and
-// failed while the leader holds no seat), a member's own play, LEAVE, gone after a follow window, blocks and
-// unfriending, the flags, holds(), the party hook, and join_user unchanged beside it.
+// RJ 604 stage 1, parties in the lobby registry over a fake box and a fake clock (Wobble Planet specs/friends.md, 2.9:
+// "the party is one place"): joining (the inviter's party; {party: null} for an app without parties; PARTY_FULL;
+// another party's invite passing a leader's lead), together or not at all (a held seat at once, PARTY_MATCH_FULL
+// changing nothing), versions saying who updates, held seats (every member not seated with the leader, renewed, not
+// presence, counted as taken), Quickplay counting every member, the leader's other joins needing a seat per member,
+// PARTY_AWAY, a member's own move, kept seats against player-left (and a stranger's Quickplay), the away kick, KICK,
+// a new leader, BRING PARTY (return), INVITE ONLY, blocks and unfriending, party_exit, the flags, the hook, holds() and
+// join_user beside it.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { verify } = require('../src/auth/tokens');
 const {
-  ADMITTED_HOLD_MS, SEAT_RESERVATION_MS, FOLLOW_WINDOW_MS, PARTIES_OFF, NOT_IN_PARTY, PARTY_LEADER,
+  ADMITTED_HOLD_MS, SEAT_RESERVATION_MS, FOLLOW_WINDOW_MS, PARTIES_OFF, NOT_IN_PARTY, PARTY_LEADER, NOT_LEADER,
+  NOT_A_MEMBER, PARTY_NO_ROOM, DEFAULT_AWAY_KICK_SEC,
 } = require('../src/match/registry');
-const { ONLINE_MS, MAX_MEMBERS } = require('../src/match/parties');
+const { ONLINE_MS, MAX_MEMBERS, EXIT_MS } = require('../src/match/parties');
+const { defaultView } = require('../src/config/remote');
 const hub = require('../src/social/hub');
 const { createGuestCull } = require('../src/guests/cull');
 const { JOIN_KEY, FP_B, makeRegistry, player, beat } = require('./match_fixture');
@@ -25,11 +27,15 @@ function tokenOf(data, nowMs) {
 }
 
 // A poll of GET /v1/me/social by p's app, party=1 unless said otherwise.
-function polled(m, p, extra = {}) {
+function polled(m, ...ps) {
+  for (const p of ps) m.reg.notePoll(p.uid, { wire: p.wire, fp: p.fp, party: true, uname: p.uname, guest: false });
+}
+
+function polledAs(m, p, extra) {
   m.reg.notePoll(p.uid, { wire: p.wire, fp: p.fp, party: true, uname: p.uname, guest: false, ...extra });
 }
 
-// p accepts <inviter>'s invite (a link unless said otherwise).
+// p accepts <inviter>'s invite (a link unless said otherwise), from p's protocol.
 function accept(m, p, inviter, extra = {}) {
   return m.reg.joinParty({
     uid: p.uid, uname: p.uname, guest: false, inviter: { uid: inviter.uid, uname: inviter.uname }, via: 'link',
@@ -48,8 +54,13 @@ async function makeParty(m, leader, ...members) {
   return m.reg.parties.of(leader.uid);
 }
 
-const seatOf = (lobby, uid) => [...lobby.seats].find(([, s]) => s.uid === uid) || null;
+const seatOf = (lobby, uid) => [...lobby.seats].find(([, s]) => s.uid === uid && !s.call) || null;
+const heldOf = (lobby, uid) => [...lobby.seats].find(([, s]) => s.uid === uid && s.call) || null;
+const seatsOf = (lobby, uid) => [...lobby.seats.values()].filter((s) => s.uid === uid);
 const slots = (m, uid) => m.reg.partyOf(uid).members.map((x) => [x.user_id, x.slot]);
+const view = (m, uid) => m.reg.partyOf(uid);
+const jp = (m, p, extra = {}) => m.reg.join({ ...p, mode: 'join_party', ...extra });
+
 // The lobby a queued join waits on: its target, or (quickplay) the one booting for it.
 function lobbyOfTicket(m, q) {
   const t = m.reg.tickets.get(q.queued.ticket);
@@ -57,59 +68,86 @@ function lobbyOfTicket(m, q) {
   return [...m.reg.lobbies.values()].find((l) => l.state === 'BOOTING');
 }
 
-// The leader joins (quickplay, or `mode`); a lobby that boots for it reaches PREGAME; the leader's poll collects the
-// seat and the game server reports them joined. Resolves the lobby.
-async function leaderTakesSeat(m, leader, mode = 'quickplay') {
-  let r = await m.reg.join({ ...leader, mode });
+// p's join (quickplay, or `mode`) ends in a seat it takes: a lobby that boots for it reaches PREGAME (with `bots`), the
+// poll collects the seat and the game server reports p joined. Resolves the lobby.
+async function takesSeat(m, p, { mode = p.mode, bots = 0, extra = {} } = {}) {
+  let r = await m.reg.join({ ...p, mode, ...extra });
   if (r.result === 'queued') {
     const lobby = lobbyOfTicket(m, r);
-    await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
-    r = m.reg.poll(r.queued.ticket, leader.install);
+    await m.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME', { bots }), join_policy: 'friends' });
+    r = m.reg.poll(r.queued.ticket, p.install);
   }
   assert.equal(r.result, 'ok', JSON.stringify(r));
   const tok = tokenOf(r.data, m.clock.t);
-  m.reg.playerJoined(tok.lobby, { user_id: leader.uid, seat: tok.seat });
+  m.reg.playerJoined(tok.lobby, { user_id: p.uid, seat: tok.seat });
   return m.reg.lobbies.get(tok.lobby);
 }
-const leaderQuickplays = (m, leader) => leaderTakesSeat(m, leader);
-const leaderHosts = (m, leader) => leaderTakesSeat(m, leader, 'create_private');
 
-// A private lobby hosted by a new player, booted to PREGAME with the host seated; `policy` its heartbeat's join_policy.
-async function privateLobby(m, policy) {
+// Member p takes the seat held for them (join_party) and the game server reports them joined.
+async function takesHeld(m, p) {
+  const r = await jp(m, p);
+  assert.equal(r.result, 'ok', JSON.stringify(r));
+  const tok = tokenOf(r.data, m.clock.t);
+  m.reg.playerJoined(tok.lobby, { user_id: p.uid, seat: tok.seat });
+  return tok;
+}
+
+// The game server reports p gone from <lobby>.
+const leaves = (m, lobby, p) => m.reg.playerLeft(lobby.id, { user_id: p.uid, seat: seatOf(lobby, p.uid)[0] });
+
+// <ms> passes in steps of at most 30 s: at each, every lobby past BOOTING heartbeats as it is (its seated players, its
+// bots, its policy) and ps's apps poll; then the sweep.
+async function later(m, ms, ...ps) {
+  while (ms > 0) {
+    const step = Math.min(ms, 30 * 1000);
+    m.advance(step);
+    ms -= step;
+    for (const l of [...m.reg.lobbies.values()]) {
+      if (l.state !== 'BOOTING') await m.reg.heartbeat(l.id, { ...beat(l, l.state, { bots: l.bots }), join_policy: l.joinPolicy });
+    }
+    polled(m, ...ps);
+  }
+  await m.reg.sweep();
+}
+
+// A lobby hosted by a new player with <bots> bots, the host seated; `policy` its join policy.
+async function hosted(m, { bots = 0, policy = 'friends' } = {}) {
   const host = player({ mode: 'create_private' });
   const q = await m.reg.join(host);
   const lobby = lobbyOfTicket(m, q);
-  await m.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME'), join_policy: policy });
+  await m.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME', { bots }), join_policy: policy });
   const r = m.reg.poll(q.queued.ticket, host.install);
   m.reg.playerJoined(lobby.id, { user_id: host.uid, seat: tokenOf(r.data, m.clock.t).seat });
   return { host, lobby };
 }
 
-test('the online window is the social hub\'s (spec 2.2\'s 40 s); a party is at most 4', () => {
+test('the away window is the social hub\'s ONLINE_MS (spec 2.2\'s 40 s); a party is at most 4; party_exit lasts 10 min; the away kick is 120 s by default', () => {
   assert.equal(ONLINE_MS, hub.ONLINE_MS);
   assert.equal(MAX_MEMBERS, 4);
+  assert.equal(EXIT_MS, 10 * 60 * 1000);
+  assert.equal(DEFAULT_AWAY_KICK_SEC, 120);
+  assert.equal(defaultView('dev').server.party_away_kick_sec, 120);
 });
 
 test('joinParty: {party: null} until the inviter\'s app polls with party=1; then the inviter\'s party, they lead in slot 1; a member\'s invite brings the next in under the same leader', async () => {
   const m = makeRegistry();
   const [a, b, c, d] = [player(), player(), player(), player()];
   assert.deepEqual(await accept(m, b, a), { result: 'ok', party: null, joined: false }, 'a never polled');
-  polled(m, a, { party: false });
-  assert.deepEqual(await accept(m, b, a), { result: 'ok', party: null, joined: false }, 'a poll without party=1: a build without parties');
-  polled(m, a);
+  polledAs(m, a, { party: false });
+  assert.deepEqual(await accept(m, b, a), { result: 'ok', party: null, joined: false }, 'a poll without party=1');
+  polled(m, a, b);
   const r = await accept(m, b, a);
   assert.equal(r.result, 'ok');
   assert.match(r.party, /^[0-9a-f]{16}$/);
-  const v = m.reg.partyOf(b.uid);
+  const v = view(m, b.uid);
   assert.deepEqual([v.id, v.leader, slots(m, b.uid)], [r.party, a.uid, [[a.uid, 1], [b.uid, 2]]]);
-  assert.deepEqual(v.members[0], { user_id: a.uid, username: a.uname, slot: 1, guest: false, with_leader: false, other_version: false });
+  assert.deepEqual(v.members[0], { user_id: a.uid, username: a.uname, slot: 1, guest: false, with_leader: false, away: false });
   assert.equal('lobby' in v || 'call' in v, false, 'no seat: no lobby, no call');
-  assert.deepEqual(m.reg.partyOf(a.uid).members, v.members, 'every member sees the same party');
+  assert.deepEqual(view(m, a.uid).members, v.members, 'every member sees the same party');
 
   assert.equal((await accept(m, c, b)).party, r.party, 'b, a member, brings c into a\'s party');
   assert.deepEqual(slots(m, c.uid), [[a.uid, 1], [b.uid, 2], [c.uid, 3]]);
   assert.deepEqual(await accept(m, c, a), { result: 'ok', party: r.party, joined: false }, 'joining a party you are in answers it again');
-  assert.deepEqual(slots(m, a.uid), [[a.uid, 1], [b.uid, 2], [c.uid, 3]]);
   assert.deepEqual(m.reg.partyMates(c.uid), [a.uid, b.uid, c.uid]);
   assert.equal(m.reg.partyMates(d.uid), null);
 
@@ -118,550 +156,630 @@ test('joinParty: {party: null} until the inviter\'s app polls with party=1; then
   assert.deepEqual(slots(m, a.uid), [[a.uid, 1], [d.uid, 2], [c.uid, 3]], 'the lowest free slot; the others keep theirs');
 
   m.advance(FOLLOW_WINDOW_MS);
-  const e = player();
-  const f = player();
+  const [e, f] = [player(), player()];
   polled(m, f);
   m.advance(FOLLOW_WINDOW_MS);
   assert.deepEqual(await accept(m, e, f), { result: 'ok', party: null, joined: false }, 'a party=1 poll counts for a follow window');
 });
 
-test('joinParty: PARTY_FULL at 4, by a member\'s invite too; `joined` says whether this call put them in; a refused join leaves the old party alone; partyMates() is what the route reads its blocks against', async () => {
+test('joinParty: PARTY_FULL at 4, by a member\'s invite too; a refused join changes nothing; partyMates() is what the route reads its blocks against', async () => {
   const m = makeRegistry();
   const [a, b, c, d, e] = [player(), player(), player(), player(), player()];
   await makeParty(m, a, b, c);
-  await makeParty(m, e);
+  await makeParty(m, e, player());
+  assert.deepEqual(m.reg.partyMates(b.uid), [a.uid, b.uid, c.uid]);
   polled(m, d);
-  const r = await accept(m, d, e);
-  assert.deepEqual([r.result, r.joined], ['ok', true]);
-  assert.deepEqual(m.reg.partyMates(a.uid), [a.uid, b.uid, c.uid], 'the members a join through a\'s invite is read against');
-  assert.deepEqual(m.reg.partyMates(b.uid), [a.uid, b.uid, c.uid], 'through a member\'s invite: the same party');
-
   assert.equal((await accept(m, d, a)).joined, true);
-  assert.equal(m.reg.parties.of(e.uid), null, 'e\'s party had only e left: it ended');
   assert.equal(m.reg.parties.of(a.uid).members.size, MAX_MEMBERS);
+  const was = m.reg.parties.of(e.uid);
   assert.deepEqual(await accept(m, e, a), { result: 'error', code: 'PARTY_FULL', opts: {} });
   assert.deepEqual(await accept(m, e, b), { result: 'error', code: 'PARTY_FULL', opts: {} }, 'by a member\'s invite too');
-  await makeParty(m, e, player());
-  const was = m.reg.parties.of(e.uid);
-  assert.equal((await accept(m, e, c)).code, 'PARTY_FULL');
   assert.equal(m.reg.parties.of(e.uid), was, 'refused: e still leads its own party');
+  assert.equal(m.reg.partyExitOf(e.uid), null);
 });
 
-test('another party\'s invite leaves the old party first: a member just leaves it; a leader\'s ends for everyone', async () => {
+test('another party\'s invite leaves the old party first: a member just leaves it; a leader\'s passes the lead (slots stay); a party left with one ends, `ended` for that one, nothing for the one who left', async () => {
   const m = makeRegistry();
   const [a, b, c, x, y] = [player(), player(), player(), player(), player()];
   await makeParty(m, a, b, c);
   await makeParty(m, x);
-  assert.equal((await accept(m, c, x)).result, 'ok');
-  assert.deepEqual(slots(m, a.uid), [[a.uid, 1], [b.uid, 2]]);
-  assert.deepEqual(slots(m, x.uid), [[x.uid, 1], [c.uid, 2]]);
+  polled(m, x);
+  assert.equal((await accept(m, a, x)).result, 'ok', 'the leader a accepts x\'s invite');
+  assert.deepEqual([view(m, b.uid).leader, slots(m, b.uid)], [b.uid, [[b.uid, 2], [c.uid, 3]]], 'b leads now, in slot 2');
+  assert.deepEqual(slots(m, a.uid), [[x.uid, 1], [a.uid, 2]]);
+  assert.equal(m.reg.partyExitOf(a.uid), null);
   polled(m, y);
-  assert.equal((await accept(m, a, y)).result, 'ok', 'a leader accepts another party\'s invite');
-  assert.equal(m.reg.partyOf(b.uid), null, 'a\'s party ended');
-  assert.deepEqual(slots(m, a.uid), [[y.uid, 1], [a.uid, 2]]);
+  assert.equal((await accept(m, c, y)).result, 'ok');
+  assert.equal(view(m, b.uid), null, 'b\'s party, left with b alone, ended');
+  assert.deepEqual(m.reg.partyExitOf(b.uid), { reason: 'ended', at: Math.floor(m.clock.t / 1000) });
+  assert.equal(m.reg.partyExitOf(c.uid), null, 'c\'s own move: no party_exit');
+  assert.match(m.logger.lines.join('\n'), /the lead passed to \d+/);
 });
 
-test('the call: the leader quickplays; an online member on the protocol gets a seat held 15 s, which is not where they are; join_party takes it as a 60 s reservation', async () => {
+test('together or not at all: with the party in a lobby a joiner gets a held seat there at once; with none free, PARTY_MATCH_FULL naming the leader, and nothing changes; a seat opening lets the same join through', async () => {
+  const m = makeRegistry();
+  const [lead, mem, n1, n2, z] = [player({ uname: 'Nova' }), player(), player(), player(), player()];
+  await makeParty(m, lead, mem);
+  const lobby = await takesSeat(m, lead, { bots: 1 });
+  assert.ok(heldOf(lobby, mem.uid), 'mem holds a seat');
+  assert.equal(view(m, lead.uid).lobby.free, 1, 'lead + mem\'s held seat + 1 bot');
+
+  polled(m, n1);
+  assert.equal((await accept(m, n1, lead)).result, 'ok');
+  const [, held] = heldOf(lobby, n1.uid);
+  assert.deepEqual([held.status, held.call, held.expiresAt], ['reserved', m.reg.parties.of(lead.uid).id, m.clock.t + ADMITTED_HOLD_MS]);
+  assert.deepEqual(view(m, n1.uid).call, { ref: lobby.ref, expiresAt: m.clock.t + ADMITTED_HOLD_MS });
+  assert.equal(view(m, n1.uid).lobby.free, 0);
+
+  await makeParty(m, n2, z);
+  const before = m.reg.parties.of(n2.uid);
+  const r = await accept(m, n2, mem);
+  assert.deepEqual(r, { result: 'error', code: 'PARTY_MATCH_FULL', opts: { message: "Nova's match is full. Try again when a seat opens." } },
+    'by a member\'s invite: the leader is named');
+  assert.equal(m.reg.parties.of(n2.uid), before, 'n2 still leads their own party');
+  assert.equal(seatsOf(lobby, n2.uid).length, 0);
+
+  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 0 }));
+  assert.equal((await accept(m, n2, mem)).result, 'ok', 'a seat opened: the same invite works');
+  assert.ok(heldOf(lobby, n2.uid));
+  assert.equal(view(m, z.uid), null, 'n2\'s old party ended');
+});
+
+test('together or not at all: a joiner already seated in the leader\'s lobby needs no seat (with_leader, no call); with no party yet, the inviter\'s seat decides', async () => {
+  const m = makeRegistry();
+  const [a, s] = [player(), player()];
+  polled(m, a, s);
+  const lobby = await takesSeat(m, a, { bots: 2 });
+  assert.equal((await m.reg.join(s)).result, 'ok', 's quickplays into the last seat');
+  const [joiner] = [player()];
+  polled(m, joiner);
+  assert.equal((await accept(m, joiner, a)).code, 'PARTY_MATCH_FULL', 'a has no party yet: a\'s lobby decides');
+  assert.equal(m.reg.parties.size, 0);
+  const r = await accept(m, s, a);
+  assert.equal(r.result, 'ok', 's is in a\'s lobby already');
+  const v = view(m, s.uid);
+  assert.deepEqual([v.members.map((x) => x.with_leader), 'call' in v, seatsOf(lobby, s.uid).length], [[true, true], false, 1]);
+});
+
+test('PARTY_OTHER_VERSION says who updates (you, them, both) against the leader\'s latest poll (the inviter\'s with no party), naming the inviter; it changes nothing; an unknown protocol refuses no one', async () => {
+  const m = makeRegistry();
+  const [lead, mem] = [player({ uname: 'Nova' }), player({ uname: 'Vega' })];
+  polled(m, lead);
+  const v = (p, inv = lead) => accept(m, p, inv);
+  const you = await v(player({ wire: 16 }));
+  assert.deepEqual(you, { result: 'error', code: 'PARTY_OTHER_VERSION', opts: {
+    message: "Update Rift Jumpers to join Nova's party.", action: { kind: 'open_store', label: 'Update' }, details: { update: 'you' },
+  } }, 'no party yet: the inviter\'s protocol');
+  assert.deepEqual((await v(player({ wire: 18 }))).opts, {
+    message: 'Nova needs to update Rift Jumpers first.', action: { kind: 'dismiss' }, details: { update: 'them' },
+  });
+  assert.deepEqual((await v(player({ fp: FP_B }))).opts, {
+    message: 'You and Nova are on different builds of Rift Jumpers.', action: { kind: 'dismiss' }, details: { update: 'both' },
+  });
+  assert.equal(m.reg.parties.size, 0, 'nothing made');
+  assert.equal((await v(player({ fp: lead.fp.toUpperCase() }))).result, 'ok', 'a fingerprint is compared lower-cased');
+
+  await makeParty(m, lead, mem);
+  polledAs(m, lead, { wire: 18 });
+  const r = await v(player(), mem);
+  assert.equal(r.opts.details.update, 'you', 'the leader\'s latest poll is the party\'s protocol');
+  assert.equal(r.opts.message, "Update Rift Jumpers to join Vega's party.", 'the inviter is named');
+
+  const [x, y] = [player(), player({ wire: 9 })];
+  polledAs(m, x, { wire: undefined, fp: undefined });
+  assert.equal((await v(y, x)).result, 'ok', 'x\'s app never named a protocol: no refusal');
+});
+
+test('held seats: the leader takes a seat; every member gets one held there, which is not where they are but is taken room; join_party makes it a 60 s reservation', async () => {
   const m = makeRegistry();
   const [lead, mem] = [player(), player()];
   await makeParty(m, lead, mem);
   const q = await m.reg.join(lead);
   assert.equal(q.result, 'queued');
   assert.equal(m.host.started.length, 1, 'one lobby spawned for the two of them');
-  const lobby = [...m.reg.lobbies.values()][0];
+  const lobby = lobbyOfTicket(m, q);
+  assert.equal(heldOf(lobby, mem.uid), null, 'a ticket is no seat: nothing held while the lobby boots');
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
-  const [heldSeat, held] = seatOf(lobby, mem.uid);
-  assert.deepEqual([held.status, held.call, held.expiresAt], ['reserved', m.reg.parties.of(lead.uid).id, m.clock.t + ADMITTED_HOLD_MS]);
-  assert.equal(m.reg.presenceOf(lead.uid), 'lobby');
+  assert.equal(m.reg.poll(q.queued.ticket, lead.install).result, 'ok', 'the ticket was admitted at the heartbeat');
+  const [heldSeat, held] = heldOf(lobby, mem.uid);
+  assert.deepEqual([held.status, held.call], ['reserved', m.reg.parties.of(lead.uid).id]);
   assert.equal(m.reg.presenceOf(mem.uid), null, 'a held seat is not where the member is');
-  assert.equal(m.reg.lobbyOf(mem.uid), null);
   assert.deepEqual([m.reg.lobbyOf(lead.uid).members, m.reg.lobbyOf(lead.uid).players], [[lead.uid], 2], 'it takes room, not presence');
   assert.equal(m.reg.holds(mem.uid), true);
-
-  const v = m.reg.partyOf(mem.uid);
-  assert.deepEqual(v.call, { ref: lobby.ref, expiresAt: m.clock.t + ADMITTED_HOLD_MS });
-  assert.deepEqual(v.lobby, { ref: lobby.ref, kind: 'quickplay', state: 'lobby', players: 2, bots: 0, max: 4, access: 'friends' });
-  assert.equal(m.reg.partyOf(lead.uid).call, undefined, 'the call is the member\'s own');
-  assert.deepEqual(v.members.map((x) => x.with_leader), [true, false], 'the leader holds a seat in their own lobby; the member not yet');
+  const v = view(m, mem.uid);
+  assert.deepEqual(v.lobby, { ref: lobby.ref, kind: 'quickplay', state: 'lobby', players: 2, bots: 0, max: 4, access: 'friends', free: 2 });
+  assert.deepEqual(v.members.map((x) => x.with_leader), [true, false]);
+  assert.equal(view(m, lead.uid).call, undefined, 'the call is the member\'s own');
 
   m.advance(5000);
-  const r = await m.reg.join({ ...mem, mode: 'join_party' });
+  const r = await jp(m, mem);
   assert.equal(r.result, 'ok', JSON.stringify(r));
   const tok = tokenOf(r.data, m.clock.t);
   assert.deepEqual([tok.lobby, tok.seat, tok.uid, tok.host], [lobby.id, heldSeat, mem.uid, false]);
   assert.deepEqual([held.call, held.expiresAt], [undefined, m.clock.t + SEAT_RESERVATION_MS], 'the held seat, now a 60 s reservation');
   assert.equal(m.reg.presenceOf(mem.uid), 'lobby');
-  assert.deepEqual(m.reg.partyOf(mem.uid).members.map((x) => x.with_leader), [true, true]);
-  assert.equal(m.reg.partyOf(mem.uid).call, undefined);
+  assert.deepEqual(view(m, mem.uid).members.map((x) => x.with_leader), [true, true]);
+  assert.equal(view(m, mem.uid).call, undefined);
   assert.match(m.logger.lines.join('\n'), /\[party\] [0-9a-f]{16}: \d+ called to lobby/);
+  assert.match(m.logger.lines.join('\n'), /took their seat in lobby/);
 });
 
-test('once per lobby: a lapsed call is not made again there; join_party then takes a seat while there is room; the leader\'s next lobby calls again', async () => {
+test('a held seat is made again (renewed in place) while the member stays unseated: never free for a stranger; a reservation the member never collects turns back into a held seat', async () => {
   const m = makeRegistry();
   const [lead, mem] = [player(), player()];
   await makeParty(m, lead, mem);
-  const lobby = await leaderQuickplays(m, lead);
-  assert.ok(seatOf(lobby, mem.uid), 'called');
-  m.advance(ADMITTED_HOLD_MS);
-  polled(m, mem);
-  polled(m, lead);
-  await m.reg.sweep();
-  assert.equal(seatOf(lobby, mem.uid), null, 'the call lapsed');
-  assert.equal(m.reg.partyOf(mem.uid).call, undefined);
-  await m.reg.sweep();
-  assert.equal(seatOf(lobby, mem.uid), null, 'and is not made again for this lobby');
+  const lobby = await takesSeat(m, lead, { bots: 2 });
+  const [seat] = heldOf(lobby, mem.uid);
+  for (let i = 0; i < 3; i++) {
+    await later(m, ADMITTED_HOLD_MS, lead, mem);
+    assert.equal(heldOf(lobby, mem.uid)[0], seat, `still the same held seat after ${i + 1} windows`);
+    assert.equal(view(m, mem.uid).call.expiresAt, m.clock.t + ADMITTED_HOLD_MS, 'the call made again');
+  }
+  const stranger = player();
+  const q = await m.reg.join(stranger);
+  assert.equal(q.result, 'queued', 'the lobby is full (lead, mem\'s held seat, 2 bots): Quickplay spawns elsewhere');
+  assert.notEqual(lobbyOfTicket(m, q), lobby);
 
-  const r = await m.reg.join({ ...mem, mode: 'join_party' });
-  assert.equal(r.result, 'ok', 'the strip\'s JOIN');
-  assert.equal(tokenOf(r.data, m.clock.t).lobby, lobby.id);
-  assert.equal(seatOf(lobby, mem.uid)[1].call, undefined);
-
-  // The member leaves that lobby; no call again there. The leader moves on (HOST): the new lobby calls them.
-  await m.reg.playerLeft(lobby.id, { user_id: mem.uid, seat: seatOf(lobby, mem.uid)[0] });
+  assert.equal((await jp(m, mem)).result, 'ok');
+  await later(m, SEAT_RESERVATION_MS, lead, mem);
+  assert.ok(heldOf(lobby, mem.uid), 'the reservation lapsed: a held seat again, before anyone else could take it');
   assert.equal(seatOf(lobby, mem.uid), null);
-  const lobby2 = await leaderHosts(m, lead);
-  assert.notEqual(lobby2, lobby);
-  assert.ok(seatOf(lobby2, mem.uid)[1].call, 'called to the new lobby');
 });
 
-test('calls go in slot order while the lobby is seatable with room: none while booting; a full lobby calls as seats open', async () => {
+test('Quickplay counts every member, whatever their app\'s protocol now: a public lobby only with room for the whole party, else a spawn for that many', async () => {
   const m = makeRegistry();
-  const [lead, m1, m2, m3] = [player({ mode: 'create_private' }), player(), player(), player()];
-  await makeParty(m, lead, m1, m2, m3);
-  const q = await m.reg.join(lead);
-  const lobby = lobbyOfTicket(m, q);
-  assert.equal(lobby.seats.size, 0, 'booting: the leader holds no seat yet, nobody is called');
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 2 }));
-  const called = () => [m1, m2, m3].filter((x) => seatOf(lobby, x.uid)).map((x) => x.uid);
-  assert.deepEqual(called(), [m1.uid], 'room for one: slot 2 first');
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 1 }));
-  assert.deepEqual(called(), [m1.uid, m2.uid], 'a seat opens: slot 3');
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'INGAME', { bots: 0 }));
-  assert.deepEqual(called(), [m1.uid, m2.uid], 'mid-match on a server that admits no spectators: not seatable');
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'INGAME', { bots: 0, admits: true }));
-  assert.deepEqual(called(), [m1.uid, m2.uid, m3.uid], 'one that admits spectators is');
-  assert.equal(m.reg.partyOf(m3.uid).lobby.state, 'match');
-});
-
-test('a member is never called on another protocol (their entry says other_version), nor while their app is away; an away member is called once back', async () => {
-  const m = makeRegistry();
-  const [lead, same, other, away] = [player(), player(), player({ fp: FP_B }), player()];
-  await makeParty(m, lead, same, other, away);
-  m.advance(ONLINE_MS);
-  for (const x of [lead, same, other]) polled(m, x);
-  const lobby = await leaderQuickplays(m, lead);
-  assert.ok(seatOf(lobby, same.uid));
-  assert.equal(seatOf(lobby, other.uid), null, 'another protocol: never called');
-  assert.equal(seatOf(lobby, away.uid), null, 'away: not called yet');
-  assert.deepEqual(m.reg.partyOf(lead.uid).members.map((x) => [x.user_id, x.other_version]),
-    [[lead.uid, false], [same.uid, false], [other.uid, true], [away.uid, false]]);
-  assert.equal(m.reg.parties.of(other.uid).id, m.reg.parties.of(lead.uid).id, 'they stay in the party');
-
-  polled(m, away);
-  await m.reg.sweep();
-  assert.ok(seatOf(lobby, away.uid)[1].call, 'back: called while the lobby has room');
-  polled(m, other, { fp: lead.fp });
-  assert.equal(m.reg.partyOf(lead.uid).members[2].other_version, false, 'their latest poll is the leader\'s protocol');
-  await m.reg.sweep();
-  assert.ok(seatOf(lobby, other.uid)[1].call, 'on the lobby\'s protocol now: called');
-});
-
-test('Quickplay counts the members online on the leader\'s protocol: only a lobby with room for all of them, else a spawn for that many', async () => {
-  const m = makeRegistry();
-  const strangers = [player(), player()];
-  const q0 = await m.reg.join(strangers[0]);
-  const x = lobbyOfTicket(m, q0);
-  await m.reg.heartbeat(x.id, beat(x, 'PREGAME'));
-  assert.equal((await m.reg.join(strangers[1])).result, 'ok', 'lobby x: 2 of 4');
-
-  const [lead, m1, m2, off] = [player(), player(), player({ fp: FP_B }), player()];
-  await makeParty(m, lead, m1, m2, off);
-  m.advance(ONLINE_MS);
-  for (const p of [lead, m1, m2]) polled(m, p);
-  // lead + m1 (m2 on another protocol, `off` away) need 2 seats: x has them.
-  const r = await m.reg.join(lead);
-  assert.equal(r.result, 'ok');
-  assert.equal(tokenOf(r.data, m.clock.t).lobby, x.id);
-  assert.ok(seatOf(x, m1.uid)[1].call, 'm1 called beside them');
-  assert.equal(x.seats.size, 4);
-
-  // Everyone online on the protocol: 4 seats. x is full: a spawn for all of them.
-  for (const p of [m2, off]) polled(m, p, { fp: lead.fp });
-  polled(m, m1);
-  const before = m.host.started.length;
-  const q = await m.reg.join(lead);
-  assert.equal(q.result, 'queued');
-  assert.equal(m.host.started.length, before + 1, 'one lobby, for four');
-  assert.equal(seatOf(x, m1.uid), null, 'the call in the lobby the leader left goes at the next drain');
-});
-
-test('INVITE ONLY: a lobby the leader is in never refuses a member, called or by join_party', async () => {
-  const m = makeRegistry();
-  const { host, lobby } = await privateLobby(m, 'invite_only');
+  const x = (await hosted(m)).lobby;
+  // x is private; a public lobby with 2 seats free:
+  const s1 = player();
+  const pub = await takesSeat(m, s1, { bots: 1 });
+  assert.notEqual(pub, x);
   const [lead, m1, m2] = [player(), player(), player()];
   await makeParty(m, lead, m1, m2);
-  const r = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [host.uid] });
-  assert.equal(r.result, 'ok', 'the leader was invited');
-  assert.ok(seatOf(lobby, m1.uid)[1].call, 'm1 called');
-  assert.ok(seatOf(lobby, m2.uid)[1].call, 'm2 called');
-  for (const x of [m1, m2]) {
-    const j = await m.reg.join({ ...x, mode: 'join_party' });
-    assert.equal(j.result, 'ok', JSON.stringify(j));
-  }
-  // A fourth member, no room to call them: join_party's lobby wait, seated when a seat opens, never refused.
-  const m3 = player();
-  polled(m, m3);
-  assert.equal((await accept(m, m3, lead)).result, 'ok');
-  assert.equal(seatOf(lobby, m3.uid), null, 'full (4 with the host): not called');
-  assert.equal((await m.reg.join({ ...m3, mode: 'join_party' })).result, 'queued', 'the lobby wait');
-  await m.reg.playerLeft(lobby.id, { user_id: host.uid, seat: seatOf(lobby, host.uid)[0] });
-  assert.equal(seatOf(lobby, m3.uid)[1].status, 'reserved', 'seated when a seat opens, never refused for the policy');
+  polledAs(m, m2, { fp: FP_B });
+  const r = await m.reg.join(lead);
+  assert.equal(r.result, 'queued', 'three seats needed, two free: no lobby');
+  const fresh = lobbyOfTicket(m, r);
+  assert.ok(fresh && fresh !== pub);
+  await m.reg.heartbeat(fresh.id, beat(fresh, 'PREGAME'));
+  assert.ok(heldOf(fresh, m1.uid) && heldOf(fresh, m2.uid), 'both held there, m2 too');
 });
 
-test('join_party: VALIDATION outside a party, for its leader and while parties are off; LOBBY_NOT_FOUND naming the leader; LOBBY_WRONG_VERSION', async () => {
+test('the leader\'s other joins need a free seat for each member: join_private and join_user on a seated friend are LOBBY_FULL "That lobby doesn\'t have room for your party."; a follow that resolves into such a lobby fails the same; HOST always fits', async () => {
   const m = makeRegistry();
-  const [lead, mem, loner] = [player({ uname: 'Nova' }), player(), player()];
-  const jp = (p, extra = {}) => m.reg.join({ ...p, mode: 'join_party', ...extra });
-  assert.deepEqual(await jp(loner), { result: 'error', code: 'VALIDATION', opts: { message: NOT_IN_PARTY } });
+  const [lead, mem, friend] = [player(), player(), player()];
   await makeParty(m, lead, mem);
-  assert.deepEqual(await jp(lead), { result: 'error', code: 'VALIDATION', opts: { message: PARTY_LEADER } });
-  assert.deepEqual(await jp(mem), { result: 'error', code: 'LOBBY_NOT_FOUND', opts: { message: "Nova isn't in a lobby right now." } });
-  m.view.flags.parties = false;
-  assert.deepEqual(await jp(mem), { result: 'error', code: 'VALIDATION', opts: { message: PARTIES_OFF } });
-  m.view.flags.parties = true;
-  m.view.flags.friends = false;
-  assert.equal((await jp(mem)).opts.message, PARTIES_OFF, 'parties need friends (the long-poll)');
-  m.view.flags.friends = true;
+  const { host, lobby: tight } = await hosted(m, { bots: 2 });
+  const full = { result: 'error', code: 'LOBBY_FULL', opts: { message: PARTY_NO_ROOM } };
+  assert.deepEqual(await m.reg.join({ ...lead, mode: 'join_private', code: tight.privateCode }), full);
+  assert.deepEqual(await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [] }), full);
+  assert.equal(seatsOf(tight, lead.uid).length, 0);
+  assert.equal((await m.reg.join({ ...player(), mode: 'join_private', code: tight.privateCode })).result, 'ok', 'a solo player fits');
 
-  const lobby = await leaderQuickplays(m, lead);
-  assert.ok(seatOf(lobby, mem.uid)[1].call);
-  assert.deepEqual(await jp(mem, { fp: FP_B }), { result: 'error', code: 'LOBBY_WRONG_VERSION', opts: {} });
-  assert.equal(seatOf(lobby, mem.uid), null, 'a join from another protocol gave up the held seat, as any join does');
-  const r = await jp(mem);
-  assert.equal(r.result, 'ok', 'from the leader\'s protocol: a seat while there is room');
+  const f = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: friend.uid, uname: friend.uname, friend: true }, invitedBy: [] });
+  assert.deepEqual([f.result, f.queued.kind], ['queued', 'follow']);
+  polled(m, lead, mem);
+  await takesSeat(m, { ...friend, mode: 'create_private' }, { bots: 2 });
+  assert.deepEqual(m.reg.poll(f.queued.ticket, lead.install), full, 'the follow resolved into a lobby the party does not fit');
+
+  const roomy = (await hosted(m, { bots: 1 })).lobby;
+  assert.equal((await m.reg.join({ ...lead, mode: 'join_private', code: roomy.privateCode })).result, 'ok');
+  assert.ok(heldOf(roomy, mem.uid), 'room for both: mem held there');
+
+});
+
+test('HOST: the leader\'s own new lobby always fits the party; the held seats move with the leader', async () => {
+  const m = makeRegistry();
+  const [lead, mem] = [player(), player()];
+  await makeParty(m, lead, mem);
+  const first = await takesSeat(m, lead, { bots: 0 });
+  assert.ok(heldOf(first, mem.uid));
+  polled(m, lead, mem);
+  const own = await takesSeat(m, lead, { mode: 'create_private', bots: 0 });
+  assert.notEqual(own, first);
+  assert.ok(heldOf(own, mem.uid), 'held in the new lobby');
+  assert.equal(heldOf(first, mem.uid), null, 'not in the old one');
+});
+
+test('PARTY_AWAY: while a member is away (their away mark, or 40 s without a poll) the leader\'s every join but join_party is refused, changing nothing; a poll ends it; a member\'s own join is not refused', async () => {
+  const m = makeRegistry();
+  const [lead, mem, other] = [player(), player(), player()];
+  await makeParty(m, lead, mem, other);
+  const { host, lobby: priv } = await hosted(m);
+  m.reg.markAway(mem.uid);
+  assert.deepEqual(view(m, lead.uid).members.map((x) => x.away), [false, true, false]);
+  const away = { result: 'error', code: 'PARTY_AWAY', opts: {} };
+  const tries = [
+    { ...lead }, { ...lead, mode: 'create_private' }, { ...lead, mode: 'join_private', code: priv.privateCode },
+    { ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [] },
+  ];
+  for (const p of tries) assert.deepEqual(await m.reg.join(p), away, p.mode);
+  assert.deepEqual([m.reg.tickets.size, m.host.started.length], [0, 1], 'no ticket, no spawn (only the host\'s lobby)');
+  polled(m, mem);
+  assert.equal(view(m, lead.uid).members[1].away, false, 'the poll ended the mark');
+
+  m.advance(ONLINE_MS - 1);
+  polled(m, lead, other);
+  assert.equal(view(m, lead.uid).members[1].away, false);
+  m.advance(1);
+  assert.equal(view(m, lead.uid).members[1].away, true, '40 s without a poll');
+  assert.deepEqual(await m.reg.join(lead), away);
+  polled(m, mem);
+  const lobby = await takesSeat(m, lead);
+
+  // In a lobby: away again; the leader's PARTY_AWAY changes nothing there (their seat, the held ones).
+  m.reg.markAway(other.uid);
+  const before = [...lobby.seats.keys()];
+  assert.deepEqual(await m.reg.join(lead), away);
+  assert.deepEqual([...lobby.seats.keys()], before);
+  const own = await m.reg.join({ ...mem, mode: 'create_private' });
+  assert.equal(own.result, 'queued', 'a member\'s own join is not refused (and takes them out)');
+});
+
+test('a member\'s own join takes them out of the party first (no party_exit); join_user {friend} naming their own leader is join_party; naming another member, an own move', async () => {
+  const m = makeRegistry();
+  const [lead, a, b, c] = [player(), player(), player(), player()];
+  await makeParty(m, lead, a, b, c);
+  const lobby = await takesSeat(m, lead);
+  const viaFriend = (p, to) => m.reg.join({ ...p, mode: 'join_user', inviter: { uid: to.uid, uname: to.uname, friend: true }, invitedBy: [] });
+  const r = await viaFriend(a, lead);
+  assert.equal(r.result, 'ok', JSON.stringify(r));
+  assert.equal(tokenOf(r.data, m.clock.t).seat, [...lobby.seats].find(([, s]) => s.uid === a.uid)[0]);
+  assert.deepEqual([heldOf(lobby, a.uid), m.reg.parties.of(a.uid).leader], [null, lead.uid], 'took the held seat, still a member');
+
+  assert.equal((await m.reg.join({ ...b, mode: 'create_private' })).result, 'queued');
+  assert.deepEqual([m.reg.parties.of(b.uid), heldOf(lobby, b.uid), m.reg.partyExitOf(b.uid)], [null, null, null]);
+  m.reg.playerJoined(lobby.id, { user_id: a.uid, seat: seatOf(lobby, a.uid)[0] });
+  assert.equal((await viaFriend(c, a)).result, 'ok', 'JOIN on a member: a seat beside them, as anyone\'s');
+  assert.equal(m.reg.parties.of(c.uid), null, 'c left the party first');
+
+  m.view.flags.parties = false;
+  assert.equal((await viaFriend(a, lead)).result, 'ok', 'parties off: a plain join_user');
+  assert.equal(m.reg.parties.of(a.uid), null, 'and an own move');
+});
+
+test('kept seats: a member\'s seat that goes (player-left, or a heartbeat no longer listing it) is held for them under a new seat id, counted as taken (a stranger\'s Quickplay and JOIN pass it by), until join_party takes it back', async () => {
+  const m = makeRegistry();
+  const [lead, mem, m2] = [player(), player(), player()];
+  await makeParty(m, lead, mem, m2);
+  const lobby = await takesSeat(m, lead, { bots: 1 });
+  await takesHeld(m, mem);
+  await takesHeld(m, m2);
+  const [oldSeat] = seatOf(lobby, mem.uid);
+  await leaves(m, lobby, mem);
+  const [keptSeat, kept] = heldOf(lobby, mem.uid);
+  assert.notEqual(keptSeat, oldSeat, 'a new seat id');
+  assert.deepEqual([kept.status, kept.kept, lobby.seats.size], ['reserved', true, 3]);
+  assert.equal(m.reg.presenceOf(mem.uid), null, 'not there');
+  const v = view(m, mem.uid);
+  assert.deepEqual([v.call.ref, v.lobby.free, v.members.map((x) => x.with_leader)], [lobby.ref, 0, [true, false, true]]);
+  assert.match(m.logger.lines.join('\n'), new RegExp(`${mem.uid}'s seat in lobby ${lobby.id} kept`));
+
+  const stranger = player();
+  const q = await m.reg.join(stranger);
+  assert.notEqual(lobbyOfTicket(m, q), lobby, 'Quickplay does not hand the kept seat to a stranger');
+  const j = await m.reg.join({ ...player(), mode: 'join_user', inviter: { uid: lead.uid, uname: lead.uname, friend: true }, invitedBy: [] });
+  assert.equal(j.result, 'queued', 'a JOIN on the leader waits: the lobby is full');
+
+  await later(m, 90 * 1000, lead, mem, m2);
+  assert.equal(heldOf(lobby, mem.uid)[0], keptSeat, 'kept, whatever the clock');
+  const r = await jp(m, mem);
+  assert.equal(r.result, 'ok');
+  assert.equal(tokenOf(r.data, m.clock.t).seat, keptSeat, 'join_party takes it back');
+
+  // m2's seat goes by the heartbeat alone (the game server missed player-left).
+  const players = [...lobby.seats].filter(([, s]) => s.status === 'seated' && s.uid !== m2.uid).map(([seat, s]) => ({ user_id: s.uid, seat }));
+  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { players, bots: 1 }));
+  assert.ok(heldOf(lobby, m2.uid), 'kept');
+
+  // A non-member's seat, or a member's outside the party's lobby, is freed as ever.
+  const other = await hosted(m);
+  await leaves(m, other.lobby, other.host);
+  assert.equal(other.lobby.seats.size, 0);
+});
+
+test('the leader\'s kept seat keeps the party in that lobby; the leader takes it back with join_party (not refused PARTY_AWAY); without one, join_party is VALIDATION', async () => {
+  const m = makeRegistry();
+  const [lead, mem, m2] = [player({ uname: 'Nova' }), player(), player()];
+  await makeParty(m, lead, mem, m2);
+  assert.deepEqual(await jp(m, lead), { result: 'error', code: 'VALIDATION', opts: { message: PARTY_LEADER } });
+  const lobby = await takesSeat(m, lead);
+  await takesHeld(m, mem);
+  m.reg.markAway(lead.uid);
+  m.reg.markAway(m2.uid);
+  await leaves(m, lobby, lead);
+  assert.ok(heldOf(lobby, lead.uid), 'the leader\'s seat is kept');
+  const v = view(m, mem.uid);
+  assert.deepEqual([v.lobby.ref, v.members.map((x) => x.with_leader)], [lobby.ref, [false, true, false]], 'the party stays in the lobby');
+  assert.ok(heldOf(lobby, m2.uid), 'm2\'s seat stays held there');
+  assert.equal(view(m, lead.uid).call.ref, lobby.ref, 'the leader is called for it');
+  polled(m, lead);
+  const r = await jp(m, lead);
+  assert.equal(r.result, 'ok', 'm2 is away, and the leader takes their seat back all the same');
   assert.equal(tokenOf(r.data, m.clock.t).lobby, lobby.id);
 });
 
-test('join_party\'s lobby wait: a follow window long, never refused, it follows the leader to their next lobby and is seated there in slot order', async () => {
+test('the away kick: away for server.party_away_kick_sec from the away mark, or from the last poll, is removed `inactive` and the kept seat goes; a poll in time saves them; an out-of-range value is the default', async () => {
   const m = makeRegistry();
-  const [lead, mem] = [player(), player()];
-  await makeParty(m, lead, mem);
-  const lobby = await leaderQuickplays(m, lead);
-  m.advance(ADMITTED_HOLD_MS);
-  polled(m, lead);
-  polled(m, mem);
+  m.view.server.party_away_kick_sec = 30;
+  const [lead, mem, m2] = [player(), player(), player()];
+  await makeParty(m, lead, mem, m2);
+  const lobby = await takesSeat(m, lead);
+  await takesHeld(m, mem);
+  m.advance(10 * 1000);
+  polled(m, lead, mem, m2);
+  m.reg.markAway(mem.uid);
+  await leaves(m, lobby, mem);
+  m.advance(29 * 1000);
+  polled(m, lead, m2);
   await m.reg.sweep();
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'INGAME'));
-  const q = await m.reg.join({ ...mem, mode: 'join_party' });
-  assert.equal(q.result, 'queued', JSON.stringify(q));
-  assert.deepEqual([q.queued.kind, q.queued.expires_in_sec], ['lobby', FOLLOW_WINDOW_MS / 1000]);
-  const t = m.reg.tickets.get(q.queued.ticket);
-  assert.equal(t.party, m.reg.parties.of(lead.uid).id);
+  assert.ok(m.reg.parties.of(mem.uid), '29 s: still a member');
+  m.reg.markAway(mem.uid);
+  m.advance(1000);
+  polled(m, lead, m2);
+  await m.reg.sweep();
+  assert.equal(m.reg.parties.of(mem.uid), null, '30 s after the first mark: removed');
+  assert.deepEqual(m.reg.partyExitOf(mem.uid), { reason: 'inactive', at: Math.floor(m.clock.t / 1000) });
+  assert.equal(heldOf(lobby, mem.uid), null, 'the kept seat went');
+  assert.match(m.logger.lines.join('\n'), new RegExp(`${mem.uid} left \\(away for 30 s\\)`));
 
-  // The leader moves to a new lobby: the wait follows and is seated there.
-  const lobby2 = await leaderQuickplays(m, lead);
-  assert.equal(t.target.lobbyId, lobby2.id);
-  const p = m.reg.poll(q.queued.ticket, mem.install);
-  assert.equal(p.result, 'ok', JSON.stringify(p));
-  assert.equal(tokenOf(p.data, m.clock.t).lobby, lobby2.id);
-});
-
-// <host> hosts a private lobby that reaches PREGAME with <bots> bots, the host seated in it. Resolves the lobby.
-async function hostsWithBots(m, host, bots) {
-  const q = await m.reg.join({ ...host, mode: 'create_private' });
-  const lobby = lobbyOfTicket(m, q);
-  await m.reg.heartbeat(lobby.id, { ...beat(lobby, 'PREGAME', { bots }), join_policy: 'friends' });
-  const r = m.reg.poll(q.queued.ticket, host.install);
-  assert.equal(r.result, 'ok', JSON.stringify(r));
-  await m.reg.playerJoined(lobby.id, { user_id: host.uid, seat: tokenOf(r.data, m.clock.t).seat });
-  return lobby;
-}
-const seatsOf = (lobby, uid) => [...lobby.seats.values()].filter((s) => s.uid === uid);
-
-test('the leader moves into a lobby with no room for the party: every join_party wait follows first, so none is seated in the lobby the leader left; seats then go in slot order', async () => {
-  const m = makeRegistry();
-  const [lead, m2, m3, f] = [player(), player(), player(), player()];
-  await makeParty(m, lead, m2, m3);
-  const a = await hostsWithBots(m, lead, 3);
-  assert.equal(seatOf(a, m2.uid), null, 'a is full: nobody called');
-  const q3 = await m.reg.join({ ...m3, mode: 'join_party' });
-  assert.equal(q3.result, 'queued', JSON.stringify(q3));
-  const t3 = m.reg.tickets.get(q3.queued.ticket);
-  assert.equal(t3.target.lobbyId, a.id);
-
-  // f's lobby b has room for the leader alone; the leader follows f there.
-  const b = await hostsWithBots(m, f, 2);
-  const r = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: f.uid, uname: f.uname, friend: true }, invitedBy: [] });
-  assert.equal(r.result, 'ok', JSON.stringify(r));
-  assert.equal(t3.target.lobbyId, b.id, 'm3\'s wait moved to b, though m2 (slot 2) could not be called there');
-  assert.equal(seatOf(b, m2.uid), null);
-
-  await m.reg.playerLeft(a.id, { user_id: lead.uid, seat: seatOf(a, lead.uid)[0] });
-  assert.equal(seatOf(a, m3.uid), null, 'a seat opens in a: m3 is not seated where the leader was');
-  assert.equal(m.reg.poll(q3.queued.ticket, m3.install).result, 'queued');
-
-  await m.reg.heartbeat(b.id, beat(b, 'PREGAME', { bots: 1 }));
-  assert.ok(seatOf(b, m2.uid)[1].call, 'one seat opens in b: slot 2 first, called');
-  assert.equal(t3.admitted, null, 'slot 3 waits');
-  await m.reg.heartbeat(b.id, beat(b, 'PREGAME', { bots: 0 }));
-  const p = m.reg.poll(q3.queued.ticket, m3.install);
-  assert.equal(p.result, 'ok', JSON.stringify(p));
-  assert.equal(tokenOf(p.data, m.clock.t).lobby, b.id);
-});
-
-test('an admitted join_party seat not yet collected moves with the leader too: its seat in the old lobby goes back', async () => {
-  const m = makeRegistry();
-  const [lead, m2, m3, f] = [player(), player(), player(), player()];
-  await makeParty(m, lead, m2, m3);
-  const a = await hostsWithBots(m, lead, 3);
-  const q3 = await m.reg.join({ ...m3, mode: 'join_party' });
-  const t3 = m.reg.tickets.get(q3.queued.ticket);
-  m.advance(ONLINE_MS);
+  // From the last poll: m2 goes quiet. 30 s is under the 40 s it takes to be away: kicked at 40 s.
+  m.reg.markAway(lead.uid);
   polled(m, lead);
-  polled(m, m3);
-  await m.reg.heartbeat(a.id, beat(a, 'PREGAME', { bots: 2 }));
-  assert.equal(t3.admitted.lobbyId, a.id, 'a seat opened: m3 admitted (m2, away, not called)');
-  assert.equal(seatOf(a, m3.uid)[1].status, 'reserved');
+  m.advance(39 * 1000);
+  polled(m, lead);
+  await m.reg.sweep();
+  assert.ok(m.reg.parties.of(m2.uid));
+  m.advance(1000);
+  polled(m, lead);
+  await m.reg.sweep();
+  assert.equal(m.reg.parties.of(m2.uid), null);
+  assert.deepEqual(m.reg.partyExitOf(lead.uid), { reason: 'ended', at: Math.floor(m.clock.t / 1000) }, 'left alone: ended');
 
-  const b = await hostsWithBots(m, f, 2);
-  const r = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: f.uid, uname: f.uname, friend: true }, invitedBy: [] });
-  assert.equal(r.result, 'ok', JSON.stringify(r));
-  assert.equal(seatOf(a, m3.uid), null, 'the uncollected seat in a went back');
-  assert.deepEqual([t3.admitted, t3.target.lobbyId], [null, b.id], 'the wait follows the leader to b');
-  assert.deepEqual(seatsOf(b, m3.uid), [], 'b has no room: m3 waits, holding no seat anywhere');
-  assert.equal(m.reg.poll(q3.queued.ticket, m3.install).result, 'queued');
+  // The default, for a value out of range; and from the last poll.
+  m.view.server.party_away_kick_sec = 5;
+  const [a, b] = [player(), player()];
+  await makeParty(m, a, b);
+  m.advance(DEFAULT_AWAY_KICK_SEC * 1000 - 1000);
+  polled(m, a);
+  await m.reg.sweep();
+  assert.ok(m.reg.parties.of(b.uid), '119 s');
+  m.advance(1000);
+  polled(m, a);
+  await m.reg.sweep();
+  assert.equal(m.reg.parties.of(b.uid), null, '120 s after b\'s last word');
 });
 
-test('a join_party wait while the leader holds no seat at all fails LOBBY_NOT_FOUND naming the leader (gap-fill), admitted or waiting, rather than seating them where the leader was', async () => {
+test('the away kick: a leader kicked passes the lead to the lowest slot not away; several due at once are each `inactive`', async () => {
   const m = makeRegistry();
-  const [lead, m2, m3] = [player({ uname: 'Nova' }), player(), player()];
-  await makeParty(m, lead, m2, m3);
-  const a = await hostsWithBots(m, lead, 3);
-  const q2 = await m.reg.join({ ...m2, mode: 'join_party' });
-  const q3 = await m.reg.join({ ...m3, mode: 'join_party' });
-  await m.reg.heartbeat(a.id, beat(a, 'PREGAME', { bots: 2 }));
-  assert.equal(m.reg.tickets.get(q2.queued.ticket).admitted.lobbyId, a.id, 'slot 2 admitted, not yet collected');
-  assert.equal(m.reg.tickets.get(q3.queued.ticket).admitted, null, 'slot 3 waits');
+  const [a, b, c, d] = [player(), player(), player(), player()];
+  await makeParty(m, a, b, c, d);
+  m.reg.markAway(b.uid);
+  m.advance(DEFAULT_AWAY_KICK_SEC * 1000);
+  polled(m, c, d);
+  m.reg.markAway(b.uid);
+  await m.reg.sweep();
+  assert.deepEqual([view(m, c.uid).leader, slots(m, c.uid)], [c.uid, [[c.uid, 3], [d.uid, 4]]], 'a and b went; c (not away) leads');
+  assert.deepEqual([m.reg.partyExitOf(a.uid).reason, m.reg.partyExitOf(b.uid).reason], ['inactive', 'inactive']);
 
-  await m.reg.playerLeft(a.id, { user_id: lead.uid, seat: seatOf(a, lead.uid)[0] });
-  assert.deepEqual([seatOf(a, m2.uid), seatOf(a, m3.uid)], [null, null], 'neither is seated where the leader was');
-  for (const [q, x] of [[q2, m2], [q3, m3]]) {
-    assert.deepEqual(m.reg.poll(q.queued.ticket, x.install),
-      { result: 'error', code: 'LOBBY_NOT_FOUND', opts: { message: "Nova isn't in a lobby right now." } });
-  }
-  assert.equal(m.reg.parties.of(m3.uid).leader, lead.uid, 'both still in the party');
+  m.advance(DEFAULT_AWAY_KICK_SEC * 1000);
+  await m.reg.sweep();
+  assert.deepEqual([m.reg.partyExitOf(c.uid).reason, m.reg.partyExitOf(d.uid).reason], ['inactive', 'inactive'], 'the last one too, not `ended`');
+  assert.equal(m.reg.parties.size, 0);
 });
 
-test('one member, one seat: a member waiting on their leader\'s full lobby by join_user is not called there as well when seats open', async () => {
+test('KICK: the leader only, another member only (VALIDATION otherwise); the kicked member\'s held seat goes, a seat of their own stays; `kicked` by the leader\'s name; kicking the last one ends the party', async () => {
   const m = makeRegistry();
-  const [lead, mem] = [player(), player()];
-  await makeParty(m, lead, mem);
-  const a = await hostsWithBots(m, lead, 3);
-  const q = await m.reg.join({ ...mem, mode: 'join_user', inviter: { uid: lead.uid, uname: lead.uname, friend: true }, invitedBy: [] });
-  assert.equal(q.result, 'queued', 'the FRIENDS tab\'s JOIN on a full lobby: a plain lobby wait');
-  await m.reg.heartbeat(a.id, beat(a, 'PREGAME', { bots: 1 }));
-  const mine = seatsOf(a, mem.uid);
-  assert.equal(mine.length, 1, `one seat, not two: ${JSON.stringify(mine)}`);
-  assert.equal(mine[0].call, undefined, 'the lobby wait\'s, not a call');
-  assert.equal(m.reg.poll(q.queued.ticket, mem.install).result, 'ok');
-  assert.equal(m.reg.partyOf(mem.uid).call, undefined);
+  const [lead, mem, m2, out] = [player({ uname: 'Nova' }), player(), player(), player()];
+  await makeParty(m, lead, mem, m2);
+  const lobby = await takesSeat(m, lead);
+  await takesHeld(m, mem);
+  assert.deepEqual(await m.reg.kickParty(mem.uid, m2.uid), { result: 'error', code: 'VALIDATION', opts: { message: NOT_LEADER } });
+  assert.deepEqual(await m.reg.kickParty(lead.uid, lead.uid), { result: 'error', code: 'VALIDATION', opts: { message: NOT_A_MEMBER } });
+  assert.deepEqual(await m.reg.kickParty(lead.uid, out.uid), { result: 'error', code: 'VALIDATION', opts: { message: NOT_A_MEMBER } });
+
+  assert.deepEqual(await m.reg.kickParty(lead.uid, mem.uid), { result: 'ok' });
+  assert.equal(seatOf(lobby, mem.uid)[1].status, 'seated', 'seated with the leader: stays seated');
+  assert.deepEqual(m.reg.partyExitOf(mem.uid), { reason: 'kicked', by: 'Nova', at: Math.floor(m.clock.t / 1000) });
+  assert.ok(heldOf(lobby, m2.uid));
+  assert.deepEqual(await m.reg.kickParty(lead.uid, m2.uid), { result: 'ok' });
+  assert.equal(heldOf(lobby, m2.uid), null, 'm2\'s held seat went');
+  assert.deepEqual([view(m, lead.uid), m.reg.partyExitOf(lead.uid).reason], [null, 'ended']);
+
+  m.view.flags.parties = false;
+  assert.deepEqual(await m.reg.kickParty(lead.uid, mem.uid), { result: 'error', code: 'VALIDATION', opts: { message: PARTIES_OFF } });
 });
 
-test('INVITE ONLY: a call\'s held seat is not someone there -- a member whose invite a joiner holds counts once they take their seat', async () => {
+test('a new leader: the leader leaving passes the lead to the lowest slot not away, else the lowest slot; slots stay; the party stays in the lobby the new leader is in, or holds a seat in', async () => {
   const m = makeRegistry();
-  const { host, lobby } = await privateLobby(m, 'invite_only');
+  const [a, b, c, d] = [player(), player(), player(), player()];
+  await makeParty(m, a, b, c, d);
+  const lobby = await takesSeat(m, a);
+  await takesHeld(m, d);
+  m.reg.markAway(b.uid);
+  await m.reg.leaveParty(a.uid);
+  assert.deepEqual([view(m, b.uid).leader, slots(m, b.uid)], [c.uid, [[b.uid, 2], [c.uid, 3], [d.uid, 4]]], 'b is away: c');
+  assert.equal(m.reg.partyExitOf(a.uid), null, 'their own leave');
+  assert.ok(seatOf(lobby, a.uid), 'a stays seated');
+  const v = view(m, d.uid);
+  assert.deepEqual([v.lobby.ref, v.members.map((x) => x.with_leader)], [lobby.ref, [false, false, true]], 'c holds a seat there: the party stays');
+  const r = await jp(m, c);
+  assert.equal(r.result, 'ok', 'the new leader takes their held seat as a kept one');
+
+  m.reg.markAway(d.uid);
+  m.reg.markAway(c.uid);
+  await m.reg.leaveParty(c.uid);
+  assert.equal(view(m, b.uid).leader, b.uid, 'everyone away: the lowest slot');
+});
+
+test('BRING PARTY (return): VALIDATION but for the leader; the party leaves its lobby -- the leader\'s seat no longer the party\'s, every held and kept seat gone -- and seats dropped afterwards are not kept; the next Quickplay takes everyone along', async () => {
+  const m = makeRegistry();
+  const [lead, mem, m2, m3] = [player({ uname: 'Nova' }), player(), player(), player()];
+  await makeParty(m, lead, mem, m2, m3);
+  assert.deepEqual(await m.reg.returnParty(mem.uid), { result: 'error', code: 'VALIDATION', opts: { message: NOT_LEADER } });
+  assert.deepEqual(await m.reg.returnParty(lead.uid), { result: 'ok' }, 'nothing to do');
+  const lobby = await takesSeat(m, lead);
+  await takesHeld(m, mem);
+  await takesHeld(m, m2);
+  await leaves(m, lobby, m2);
+  assert.ok(heldOf(lobby, m2.uid) && heldOf(lobby, m3.uid));
+
+  assert.deepEqual(await m.reg.returnParty(lead.uid), { result: 'ok' });
+  assert.deepEqual([heldOf(lobby, m2.uid), heldOf(lobby, m3.uid)], [null, null], 'kept and held seats went');
+  assert.equal(seatOf(lobby, lead.uid)[1].status, 'seated', 'still connected: a seat for room and presence');
+  assert.equal(m.reg.presenceOf(lead.uid), 'lobby');
+  const v = view(m, mem.uid);
+  assert.deepEqual(['lobby' in v, 'call' in v, v.members.map((x) => x.with_leader)], [false, false, [false, false, false, false]]);
+  assert.deepEqual(await jp(m, mem), { result: 'error', code: 'LOBBY_NOT_FOUND', opts: { message: "Nova isn't in a lobby right now." } });
+  await leaves(m, lobby, mem);
+  await leaves(m, lobby, lead);
+  assert.equal(lobby.seats.size, 0, 'not kept: the party left that lobby');
+
+  polled(m, lead, mem, m2, m3);
+  const next = await takesSeat(m, lead);
+  assert.ok(heldOf(next, mem.uid) && heldOf(next, m2.uid) && heldOf(next, m3.uid), 'everyone along to the next one');
+  m.view.flags.parties = false;
+  assert.equal((await m.reg.returnParty(lead.uid)).opts.message, PARTIES_OFF);
+});
+
+test('INVITE ONLY: a held seat is no one there; a member is never refused by the policy of a lobby the leader is in', async () => {
+  const m = makeRegistry();
+  const { host, lobby } = await hosted(m, { policy: 'invite_only' });
   const [lead, mem, j] = [player(), player(), player()];
   await makeParty(m, lead, mem);
-  assert.equal((await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [host.uid] })).result, 'ok');
-  assert.ok(seatOf(lobby, mem.uid)[1].call, 'mem called: a held seat');
+  const r = await m.reg.join({ ...lead, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [host.uid] });
+  assert.equal(r.result, 'ok', 'the leader was invited');
+  assert.ok(heldOf(lobby, mem.uid), 'mem held there');
   const byMem = { ...j, mode: 'join_user', inviter: { uid: host.uid, uname: host.uname, friend: true }, invitedBy: [mem.uid] };
   assert.deepEqual(await m.reg.join(byMem), { result: 'error', code: 'LOBBY_INVITE_ONLY', opts: {} }, 'mem is not there yet');
-  assert.equal((await m.reg.join({ ...mem, mode: 'join_party' })).result, 'ok');
+  assert.equal((await jp(m, mem)).result, 'ok', 'never refused for the policy');
   assert.equal((await m.reg.join(byMem)).result, 'ok', 'mem holds their seat now: their invite admits j');
 });
 
-test('a member\'s own play drops their call and keeps them in the party; the leader\'s next lobby calls them', async () => {
-  const m = makeRegistry();
-  const [lead, mem] = [player(), player()];
-  await makeParty(m, lead, mem);
-  const lobby = await leaderQuickplays(m, lead);
-  assert.ok(seatOf(lobby, mem.uid));
-  const own = await m.reg.join({ ...mem, mode: 'create_private' });
-  assert.equal(own.result, 'queued');
-  assert.equal(seatOf(lobby, mem.uid), null, 'the held seat went with their own join');
-  assert.equal(m.reg.parties.of(mem.uid).leader, lead.uid, 'still in the party');
-  assert.equal(m.reg.partyOf(mem.uid).call, undefined);
-  const lobby2 = await leaderHosts(m, lead);
-  assert.notEqual(lobby2, lobby);
-  assert.ok(seatOf(lobby2, mem.uid)[1].call);
-});
-
-test('LEAVE: a member\'s call and lobby wait go; a party left with one ends; the leader leaving ends it for everyone, who stay where they are', async () => {
-  const m = makeRegistry();
-  const [lead, m1, m2, m3] = [player(), player(), player(), player()];
-  const party = await makeParty(m, lead, m1, m2, m3);
-  const lobby = await leaderQuickplays(m, lead);
-  assert.equal((await m.reg.join({ ...m1, mode: 'join_party' })).result, 'ok');
-  assert.ok(seatOf(lobby, m2.uid) && seatOf(lobby, m3.uid));
-  assert.equal(await m.reg.leaveParty(m2.uid), true);
-  assert.equal(seatOf(lobby, m2.uid), null, 'm2\'s call went');
-  assert.deepEqual(slots(m, lead.uid), [[lead.uid, 1], [m1.uid, 2], [m3.uid, 4]]);
-  assert.equal(await m.reg.leaveParty(m2.uid), false, 'not in a party: nothing');
-
-  assert.equal(await m.reg.leaveParty(lead.uid), true);
-  assert.equal(m.reg.parties.size, 0, 'the leader left: the party ended');
-  assert.equal(seatOf(lobby, m3.uid), null, 'm3\'s call went');
-  assert.equal(seatOf(lobby, m1.uid)[1].status, 'reserved', 'm1, already in the lobby, stays');
-  assert.equal(m.reg.partyOf(m1.uid), null);
-  assert.match(m.logger.lines.join('\n'), new RegExp(`\\[party\\] ${party.id} ended: its leader ${lead.uid} left \\(LEAVE\\)`));
-
-  const [a, b] = [player(), player()];
-  await makeParty(m, a, b);
-  await m.reg.leaveParty(b.uid);
-  assert.equal(m.reg.partyOf(a.uid), null, 'only its leader left: it ended');
-});
-
-test('LEAVE drops join_party\'s lobby wait; a lobby wait another member holds outlives the party', async () => {
-  const m = makeRegistry();
-  const [lead, m1, m2] = [player(), player(), player()];
-  await makeParty(m, lead, m1, m2);
-  const lobby = await leaderQuickplays(m, lead);
-  m.advance(ADMITTED_HOLD_MS);
-  for (const p of [lead, m1, m2]) polled(m, p);
-  await m.reg.sweep();
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'INGAME'));
-  const q1 = await m.reg.join({ ...m1, mode: 'join_party' });
-  const q2 = await m.reg.join({ ...m2, mode: 'join_party' });
-  assert.deepEqual([q1.result, q2.result], ['queued', 'queued']);
-  await m.reg.leaveParty(m1.uid);
-  assert.equal(m.reg.poll(q1.queued.ticket, m1.install), null, 'gone: QUEUE_TICKET_INVALID at the route');
-  await m.reg.leaveParty(lead.uid);
-  assert.equal(m.reg.poll(q2.queued.ticket, m2.install).result, 'queued', 'a plain lobby wait now');
-  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
-  assert.equal(m.reg.poll(q2.queued.ticket, m2.install).result, 'ok');
-});
-
-test('gone: a member unseen for a follow window leaves; a poll, a party call or a seat keeps them; an unseen leader ends the party', async () => {
-  const m = makeRegistry({ followWindowMs: 100 * 1000 });
-  const [lead, polls, calls, sits] = [player(), player(), player(), player()];
-  await makeParty(m, lead, polls, calls, sits);
-  m.advance(10 * 1000);
-  const lobby = await leaderQuickplays(m, lead);
-  assert.equal((await m.reg.join({ ...sits, mode: 'join_party' })).result, 'ok');
-  m.reg.playerJoined(lobby.id, { user_id: sits.uid, seat: seatOf(lobby, sits.uid)[0] });
-  for (let i = 0; i < 9; i++) {
-    m.advance(10 * 1000);
-    polled(m, polls, { party: false });
-    await m.reg.join({ ...calls, mode: 'join_party' });
-    await m.reg.sweep();
-  }
-  m.advance(1000);
-  await m.reg.sweep();
-  assert.deepEqual(m.reg.partyOf(lead.uid).members.map((x) => x.user_id).sort((a, b) => a - b),
-    [lead.uid, polls.uid, calls.uid, sits.uid].sort((a, b) => a - b), 'the leader sits; polls polled; calls called');
-  await m.reg.playerLeft(lobby.id, { user_id: lead.uid, seat: seatOf(lobby, lead.uid)[0] });
-  m.advance(100 * 1000);
-  polled(m, polls);
-  await m.reg.sweep();
-  assert.equal(m.reg.partyOf(polls.uid), null, 'the leader, unseen for the window, left: the party ended');
-  assert.match(m.logger.lines.join('\n'), /left \(not seen for 100 s\)/);
-});
-
-test('blocks: the blocker leaves, unless they lead, then the blocked one goes; unfriending takes out a member who came by that friend\'s in-app invite, not a link\'s', async () => {
+test('blocks: the blocker goes, unless they lead, then the blocked one -- `removed` either way; unfriending removes a member who came by that friend\'s in-app invite, not a link\'s', async () => {
   const m = makeRegistry();
   const [lead, m1, m2, m3] = [player(), player(), player(), player()];
   await makeParty(m, lead, m1);
-  polled(m, m2);
-  polled(m, m3);
-  assert.equal((await accept(m, m2, m1, { via: 'friend' })).result, 'ok', 'm2 by m1\'s in-app invite');
-  assert.equal((await accept(m, m3, lead, { via: 'friend' })).result, 'ok', 'm3 by the leader\'s');
-  assert.deepEqual(m.reg.parties.member(m2.uid).via, 'friend');
-
+  polled(m, m2, m3);
+  assert.equal((await accept(m, m2, m1, { via: 'friend' })).result, 'ok');
+  assert.equal((await accept(m, m3, lead, { via: 'friend' })).result, 'ok');
   assert.equal(await m.reg.partyBlock(m1.uid, 4040), false, 'not a member: nothing');
   assert.equal(await m.reg.partyUnfriend(lead.uid, m1.uid), 0, 'm1 came by the leader\'s link: stays');
-  assert.equal(await m.reg.partyUnfriend(m2.uid, m1.uid), 1, 'm2 came by m1\'s in-app invite');
-  assert.equal(m.reg.partyOf(m2.uid), null);
+  assert.equal(await m.reg.partyUnfriend(m2.uid, m1.uid), 1);
+  assert.deepEqual([view(m, m2.uid), m.reg.partyExitOf(m2.uid).reason], [null, 'removed']);
 
   assert.equal(await m.reg.partyBlock(m3.uid, m1.uid), true);
-  assert.equal(m.reg.partyOf(m3.uid), null, 'm3 blocked m1: the blocker leaves');
-  assert.ok(m.reg.partyOf(m1.uid));
+  assert.deepEqual([view(m, m3.uid), m.reg.partyExitOf(m3.uid).reason], [null, 'removed'], 'm3 blocked m1: the blocker goes');
   assert.equal(await m.reg.partyBlock(lead.uid, m1.uid), true);
-  assert.equal(m.reg.partyOf(lead.uid), null, 'the leader blocked m1: m1 goes, and a party of one ends');
+  assert.equal(m.reg.partyExitOf(m1.uid).reason, 'removed', 'the leader blocked m1: m1 goes');
+  assert.deepEqual([view(m, lead.uid), m.reg.partyExitOf(lead.uid).reason], [null, 'ended'], 'a party of one ends');
 });
 
-test('flags.parties off: no Quickplay count, no calls, joinParty {party: null}, until the next sweep ends the party', async () => {
+test('party_exit: only while in no party, for 10 min, never for one\'s own leave; joining a party forgets it', async () => {
   const m = makeRegistry();
-  const stranger = player();
-  const q0 = await m.reg.join(stranger);
-  const x = lobbyOfTicket(m, q0);
-  await m.reg.heartbeat(x.id, beat(x, 'PREGAME', { bots: 2 }));
-  const [lead, mem, other] = [player(), player(), player()];
-  await makeParty(m, lead, mem);
-  m.view.flags.parties = false;
-  polled(m, other);
-  assert.deepEqual(await accept(m, other, lead), { result: 'ok', party: null, joined: false });
-  const r = await m.reg.join(lead);
-  assert.equal(r.result, 'ok', 'one seat is enough: the member is not counted');
-  assert.equal(tokenOf(r.data, m.clock.t).lobby, x.id);
-  assert.equal(seatOf(x, mem.uid), null, 'and not called');
-  assert.equal(m.reg.parties.size, 1, 'the party lasts until the sweep');
-  m.view.flags.parties = true;
-  await m.reg.sweep();
-  assert.equal(seatOf(x, mem.uid), null, 'x is full now');
+  const [lead, mem, x] = [player(), player(), player()];
+  await makeParty(m, lead, mem, x);
+  await m.reg.kickParty(lead.uid, mem.uid);
+  const at = Math.floor(m.clock.t / 1000);
+  assert.deepEqual(m.reg.partyExitOf(mem.uid), { reason: 'kicked', by: lead.uname, at });
+  m.advance(EXIT_MS - 1);
+  assert.equal(m.reg.partyExitOf(mem.uid).at, at);
+  m.advance(1);
+  assert.equal(m.reg.partyExitOf(mem.uid), null, '10 min');
+
+  await m.reg.kickParty(lead.uid, x.uid);
+  polled(m, lead, x);
+  assert.equal((await accept(m, x, lead)).result, 'ok');
+  assert.equal(m.reg.partyExitOf(x.uid), null, 'in a party again');
+  await m.reg.leaveParty(x.uid);
+  assert.equal(m.reg.partyExitOf(x.uid), null, 'their own leave: none, the earlier one forgotten');
+  assert.equal(m.reg.partyExitOf(lead.uid).reason, 'ended');
 });
 
-test('flags off: the sweep ends every party and its calls, logging once', async () => {
+test('flags.parties off: {party: null}, the leader joins as one, no held seats, no PARTY_AWAY, join_party / kick / return VALIDATION; the next sweep ends every party with no party_exit, logging once', async () => {
   for (const flag of ['parties', 'friends']) {
     const m = makeRegistry();
-    const [lead, mem] = [player(), player()];
+    const [lead, mem, other] = [player(), player(), player()];
     await makeParty(m, lead, mem);
-    const lobby = await leaderQuickplays(m, lead);
-    assert.ok(seatOf(lobby, mem.uid));
+    const pub = await takesSeat(m, player(), { bots: 2 });
     m.view.flags[flag] = false;
-    assert.ok(m.reg.partyOf(mem.uid), 'until the sweep');
+    polled(m, other);
+    assert.deepEqual(await accept(m, other, lead), { result: 'ok', party: null, joined: false }, flag);
+    m.reg.markAway(mem.uid);
+    const r = await m.reg.join(lead);
+    assert.equal(r.result, 'ok', `${flag}: one seat is enough, nobody away counts`);
+    assert.equal(tokenOf(r.data, m.clock.t).lobby, pub.id);
+    assert.equal(heldOf(pub, mem.uid), null, 'no held seat');
+    assert.equal((await jp(m, mem)).opts.message, PARTIES_OFF);
+    assert.equal((await m.reg.kickParty(lead.uid, mem.uid)).opts.message, PARTIES_OFF);
+    assert.equal((await m.reg.returnParty(lead.uid)).opts.message, PARTIES_OFF);
+    assert.equal(m.reg.parties.size, 1, 'until the sweep');
     await m.reg.sweep();
     await m.reg.sweep();
-    assert.deepEqual([m.reg.parties.size, m.reg.partyOf(mem.uid), seatOf(lobby, mem.uid)], [0, null, null], flag);
+    assert.deepEqual([m.reg.parties.size, view(m, mem.uid), m.reg.partyExitOf(mem.uid), m.reg.partyExitOf(lead.uid)], [0, null, null, null], flag);
     assert.equal(m.logger.lines.filter((l) => /parties are off \(flags.parties or flags.friends\): ending 1/.test(l)).length, 1, flag);
-    assert.equal(m.reg.holds(mem.uid), false);
   }
 });
 
-test('onParty hears every member when their view changes (a join, a call made, a call lapsing, a leave), nothing when it does not; a listener that throws does not stop the rest', async () => {
+test('flags off with the party in a lobby: the sweep ends it and every held seat goes', async () => {
+  const m = makeRegistry();
+  const [lead, mem] = [player(), player()];
+  await makeParty(m, lead, mem);
+  const lobby = await takesSeat(m, lead);
+  m.view.flags.parties = false;
+  await m.reg.sweep();
+  assert.deepEqual([heldOf(lobby, mem.uid), m.reg.holds(mem.uid)], [null, false]);
+});
+
+test('onParty hears every member whose view changes (a join, a held seat, away, a lead, a leave, a party_exit lapsing), nothing when nothing changed; a listener that throws does not stop the rest', async () => {
   const lines = [];
   const m = makeRegistry({ logger: { info() {}, warn() {}, error: (s) => lines.push(s) } });
   m.reg.onParty(() => { throw new Error('boom'); });
   const calls = [];
   m.reg.onParty((uids) => calls.push([...uids].sort((a, b) => a - b)));
-  const [lead, mem] = [player(), player()];
+  const [lead, mem, m2] = [player(), player(), player()];
   const sorted = (...p) => p.map((y) => y.uid).sort((a, b) => a - b);
+  const last = () => calls[calls.length - 1];
   polled(m, lead);
   assert.deepEqual(calls, [], 'a poll of someone in no party');
   polled(m, mem);
   await accept(m, mem, lead);
-  assert.deepEqual(calls, [sorted(lead, mem)]);
+  assert.deepEqual(last(), sorted(lead, mem));
   assert.match(lines.join('\n'), /a party listener failed: boom/);
+  const n = calls.length;
   polled(m, mem);
   await m.reg.sweep();
-  assert.equal(calls.length, 1, 'nothing changed');
-  const lobby = await leaderQuickplays(m, lead);
-  assert.deepEqual(calls.slice(1), [sorted(lead, mem)], 'the call made');
-  m.advance(ADMITTED_HOLD_MS);
-  polled(m, lead);
+  assert.equal(calls.length, n, 'nothing changed');
+  await takesSeat(m, lead);
+  assert.deepEqual(last(), sorted(lead, mem), 'the held seat made');
+  const k = calls.length;
+  m.reg.markAway(mem.uid);
+  assert.equal(calls.length, k + 1, 'away');
   polled(m, mem);
+  assert.equal(calls.length, k + 2, 'back');
+  polled(m, m2);
+  await accept(m, m2, lead);
+  await m.reg.leaveParty(lead.uid);
+  assert.deepEqual(last(), sorted(lead, mem, m2), 'a lead passing, heard by the one who left too');
+  await m.reg.kickParty(mem.uid, m2.uid);
+  assert.deepEqual(last(), sorted(mem, m2), 'the party ended: the kicked one and the last one');
+  const e = calls.length;
+  m.advance(EXIT_MS);
   await m.reg.sweep();
-  assert.deepEqual(calls.slice(2), [sorted(lead, mem)], 'the call lapsed');
-  polled(m, mem, { uname: 'renamed' });
-  assert.deepEqual(calls.slice(3), [sorted(lead, mem)], 'a name (a guest\'s upgrade) moves the view');
-  assert.equal(m.reg.partyOf(lead.uid).members[1].username, 'renamed');
-  polled(m, mem, { fp: FP_B });
-  assert.deepEqual(calls.slice(4), [sorted(lead, mem)], 'other_version');
-  await m.reg.leaveParty(mem.uid);
-  assert.deepEqual(calls.slice(5), [sorted(lead, mem)], 'a leave (and the party\'s end) is heard by those who left too');
-  assert.ok(lobby);
+  assert.deepEqual(calls.slice(e), [sorted(mem, m2)], 'both party_exits lapsed');
 });
 
-test('holds: a party member holds (the guest cull passes them by); join_user is untouched: on a party leader with no seat it is a follow, and makes no party', async () => {
+test('a held seat no member points at goes at the sweep (the safety net)', async () => {
+  const m = makeRegistry();
+  const [lead, mem] = [player(), player()];
+  await makeParty(m, lead, mem);
+  const lobby = await takesSeat(m, lead);
+  lobby.seats.set('stray', { uid: 4242, uname: '', status: 'reserved', expiresAt: m.clock.t, call: 'nope' });
+  await m.reg.sweep();
+  assert.equal(lobby.seats.has('stray'), false);
+  assert.ok(heldOf(lobby, mem.uid), 'the real one stays');
+});
+
+test('holds: a party member holds (the guest cull passes them by); join_user is untouched: on a party leader with no seat it is a follow, makes no party, and is seated beside the leader as ever', async () => {
   const m = makeRegistry();
   const [lead, mem, friend] = [player(), player(), player()];
   assert.equal(m.reg.holds(mem.uid), false);
@@ -669,23 +787,31 @@ test('holds: a party member holds (the guest cull passes them by); join_user is 
   assert.deepEqual([m.reg.holds(lead.uid), m.reg.holds(mem.uid)], [true, true]);
   const f = await m.reg.join({ ...friend, mode: 'join_user', inviter: { uid: lead.uid, uname: lead.uname, friend: true } });
   assert.deepEqual([f.result, f.queued.kind], ['queued', 'follow']);
-  assert.equal(m.reg.partyOf(friend.uid), null);
+  assert.equal(view(m, friend.uid), null);
+  polled(m, lead, mem);
+  const lobby = await takesSeat(m, lead);
+  assert.equal(m.reg.poll(f.queued.ticket, friend.install).result, 'ok', 'the follower, seated beside the leader');
+  assert.ok(heldOf(lobby, mem.uid), 'and the member\'s seat held first');
 
-  // The leader takes a seat: the follower is seated beside them, as ever; the member is called.
-  const lobby = await leaderQuickplays(m, lead);
-  assert.equal(m.reg.poll(f.queued.ticket, friend.install).result, 'ok');
-  assert.ok(seatOf(lobby, mem.uid)[1].call);
-
-  // A member holding only a call's seat is not in a lobby: a JOIN on them is a follow, not a seat there.
   const g = await m.reg.join({ ...player(), mode: 'join_user', inviter: { uid: mem.uid, uname: mem.uname, friend: true } });
-  assert.deepEqual([g.result, g.queued.kind], ['queued', 'follow']);
+  assert.deepEqual([g.result, g.queued.kind], ['queued', 'follow'], 'a member holding only a held seat is in no lobby: a JOIN on them follows');
+});
+
+test('joining a party gives up the joiner\'s tickets (their own waits are moot once the party decides where they go)', async () => {
+  const m = makeRegistry();
+  const [lead, friend, joiner] = [player(), player(), player()];
+  polled(m, lead, joiner);
+  const f = await m.reg.join({ ...joiner, mode: 'join_user', inviter: { uid: friend.uid, uname: friend.uname, friend: true } });
+  assert.equal(f.result, 'queued');
+  assert.equal((await accept(m, joiner, lead)).result, 'ok');
+  assert.equal(m.reg.poll(f.queued.ticket, joiner.install), null, 'gone: QUEUE_TICKET_INVALID at the route');
 });
 
 test('the guest cull passes a guest in a party by (holds()), and culls them once they have left', async () => {
   const m = makeRegistry();
   const [lead, guest] = [player(), player()];
   polled(m, lead);
-  assert.equal((await accept(m, { ...guest }, lead, { guest: true })).result, 'ok');
+  assert.equal((await accept(m, guest, lead, { guest: true })).result, 'ok');
   const deleted = [];
   const store = { findIdleGuests: async () => [guest.uid], deleteUser: async (uid) => deleted.push(uid) > 0 };
   const cull = createGuestCull({ config: () => ({ server: { guest_cull_days: 30 } }), match: m.reg, store, logger: m.logger });

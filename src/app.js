@@ -156,7 +156,8 @@ async function main() {
   // RJ 496: the social long-poll, presence and in-app invites, in memory; presence follows the registry's seats. RJ 604:
   // and each member's view of their party, which follows the registry's parties.
   const social = createSocialHub({
-    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyMates: match.partyMates,
+    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyExitOf: match.partyExitOf,
+    partyMates: match.partyMates,
   });
   match.onPresence(social.presenceChanged);
   match.onParty(social.partyChanged);

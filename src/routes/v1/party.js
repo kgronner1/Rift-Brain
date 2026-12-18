@@ -1,8 +1,11 @@
 'use strict';
 // Parties (RJ 604 stage 1; Wobble Planet specs/friends.md, 2.9):
-//   POST /v1/party/join   🔒 {friend: <user_id>} | {invite: <id>} -> {party} | {party: null}
-//   POST /v1/party/leave  🔒 {}                                    -> {}
-// Neither is a multiplayer route (gates 4 and 5 do not apply). Taking a seat in the leader's lobby is
+//   POST /v1/party/join    🔒 {friend: <user_id>} | {invite: <id>} -> {party} | {party: null}
+//   POST /v1/party/leave   🔒 {}                                    -> {}
+//   POST /v1/party/kick    🔒 {user_id}                             -> {party}
+//   POST /v1/party/return  🔒 {}                                    -> {party}
+//   POST /v1/party/away    🔒 {}                                    -> {}
+// None is a multiplayer route (gates 4 and 5 do not apply). Taking a seat in the party's lobby is
 // POST /v1/match/join {mode: "join_party"} (match.js, the registry); the party itself is the registry's
 // (match/registry.js, match/parties.js), and each member's view of it the social hub's (social/hub.js).
 //
@@ -22,18 +25,28 @@
 //   one), read with the inviter's relation again before the registry's lock (nothing under it touches the database);
 // - then the registry (joinParty), under its lock: ok {party: null} when the inviter cannot have a party (their app has
 //   not polled with party=1 within a follow window, and they lead none: a build without parties); PARTY_FULL at 4
-//   members. Joining a party you are already in answers it again.
+//   members; PARTY_OTHER_VERSION against the party's protocol (its message, action and details.update say who must
+//   update); PARTY_MATCH_FULL ("<LEADER>'s match is full. Try again when a seat opens.") while the party is in a lobby
+//   with no free seat for the caller. Joining a party you are already in answers it again.
 // - A join that put the caller in a party reads it all again against the members as they are now, as join_user's
 //   recheck does (routes/v1/match.js): a block or unfriend that landed between the first read and the join, or a
 //   member who joined meanwhile with a block against the caller, takes the caller out again (LEAVE's path) and refuses
 //   the join (NOT_FRIENDS, INVITE_INVALID, PARTY_UNAVAILABLE). A block or unfriend landing after that is the block and
 //   unfriend routes' (they tell the registry after their write). Two joiners with a block between them who join at once
 //   may both be refused.
-// - ok {party}: the caller's view of the party, as the long-poll's `party` (its `call` when the leader holds a seat).
-//   Joining by {friend} drops that friend's in-app invites to the caller; {party: null} keeps them (the client follows
-//   by join_user next, and an INVITE ONLY lobby may need them).
+// - ok {party}: the caller's view of the party, as the long-poll's `party` (its `call` when the party is in a lobby and
+//   the caller is not seated there). No refusal uses an invite up: only a join that succeeds (ok {party}) drops the
+//   inviter's in-app invites to the caller (gap-fill: by a link too); {party: null} keeps them (the client follows by
+//   join_user next, and an INVITE ONLY lobby may need them). An invite link is never used up.
 //
 // POST /v1/party/leave: ok {} in a party or not, flags or not, and never limited (gap-fill: leaving must always work).
+// POST /v1/party/kick {user_id}: VALIDATION for a user_id that is no user id, while parties are off, unless the caller
+//   leads a party, or unless user_id is another of its members; else that member goes (`kicked`), and the answer is the
+//   caller's view of the party (null when it ended: a party of one). Not limited (gap-fill: the leader's alone).
+// POST /v1/party/return (BRING PARTY): VALIDATION while parties are off or unless the caller leads a party; else the
+//   party leaves its lobby (nothing to do when it holds no seat), and the answer is the caller's view.
+// POST /v1/party/away: ok {} in a party or not, flags or not, never limited (gap-fill, as leave): the caller's app is
+//   away until its next poll.
 
 const { fail, sendOk } = require('../../contract/envelope');
 const friendStore = require('../../storage/friends');
@@ -122,12 +135,30 @@ function registerPartyRoutes(router, {
         fail(raced);
       }
     }
-    if (byFriend) social.dropInvite(friendId, me.user_id);
+    social.dropInvite(inviter.uid, me.user_id);
     sendOk(res, { party: social.partyView(me.user_id) });
   }));
 
   router.post('/party/leave', requireSession, route(async (req, res) => {
     await match.leaveParty(req.session.uid);
+    sendOk(res, {});
+  }));
+
+  router.post('/party/kick', requireSession, route(async (req, res) => {
+    const target = requireUserId(body(req).user_id);
+    const r = await match.kickParty(req.session.uid, target);
+    if (r.result === 'error') fail(r.code, r.opts || {});
+    sendOk(res, { party: social.partyView(req.session.uid) });
+  }));
+
+  router.post('/party/return', requireSession, route(async (req, res) => {
+    const r = await match.returnParty(req.session.uid);
+    if (r.result === 'error') fail(r.code, r.opts || {});
+    sendOk(res, { party: social.partyView(req.session.uid) });
+  }));
+
+  router.post('/party/away', requireSession, route(async (req, res) => {
+    match.markAway(req.session.uid);
     sendOk(res, {});
   }));
 }

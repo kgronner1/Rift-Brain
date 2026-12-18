@@ -105,7 +105,7 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
     if (social) social.userDeleted(uid);
     if (match) {
       await match.releasePlayer(uid);
-      // RJ 604: a deleted account leaves its party (a leader's ends).
+      // RJ 604: a deleted account leaves its party (a leader's passes the lead).
       if (typeof match.leaveParty === 'function') await match.leaveParty(uid, 'account deleted');
     }
     sendOk(res, {});
