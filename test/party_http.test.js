@@ -16,6 +16,7 @@ const { CODES } = require('../src/contract/codes');
 const { createSocialHub } = require('../src/social/hub');
 const { newInviteId } = require('../src/storage/invites');
 const { JOINS_PER_HOUR } = require('../src/routes/v1/party');
+const { SOCIAL_POLLS_PER_HOUR } = require('../src/routes/v1/friends');
 const { ADMITTED_HOLD_MS, SEAT_RESERVATION_MS } = require('../src/match/registry');
 const { SESSION_KEY, JOIN_KEY, FP_A, FP_B, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
 const { fakeFriends } = require('./friends_fixture');
@@ -436,6 +437,22 @@ test('POST /v1/party/away: ok {} always (in no party, flags off, never limited);
   s.view.flags.parties = false;
   assert.deepEqual(ok(await s.away(8)), {});
   assertError(await s.call('POST', '/v1/party/away', { uid: 0, body: {} }), 'AUTH_REQUIRED');
+});
+
+test('a poll refused RATE_LIMITED is still word from the app: the member is not away for it', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  ok(await s.join(8, { invite: await s.mint(7) }));
+  for (let i = 0; i < SOCIAL_POLLS_PER_HOUR; i++) assert.equal((await s.poll(8)).status, 200);
+  assertError(await s.poll(8), 'RATE_LIMITED');
+  s.advance(30 * 1000);
+  assertError(await s.poll(8), 'RATE_LIMITED');
+  s.advance(30 * 1000);
+  ok(await s.poll(7));
+  assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.away), [false, false], 'heard from 30 s ago, not 60');
+  s.advance(41 * 1000);
+  ok(await s.poll(7));
+  assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.away), [false, true], 'nothing for 41 s: away');
 });
 
 test('a leader\'s join_private into a lobby without a seat per member: LOBBY_FULL "That lobby doesn\'t have room for your party."', async (t) => {

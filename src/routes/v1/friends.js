@@ -201,13 +201,14 @@ function registerFriendRoutes(router, {
     try {
       const party = req.query.party === '1';
       const me = await (party ? account(req) : friendAccount(req));
-      rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
-      const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
-      if (gone.signal.aborted) return;
+      // RJ 604: a poll is word from the app, refused RATE_LIMITED or not (a member over the limit is not away).
       if (match) {
         const c = req.rjClient;
         match.notePoll(me.user_id, { wire: c.wire, fp: c.fp, party, uname: me.username, guest: me.guest });
       }
+      rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
+      const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
+      if (gone.signal.aborted) return;
       const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal, party });
       if (data === null || gone.signal.aborted) return;
       sendOk(res, data);
