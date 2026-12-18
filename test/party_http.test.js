@@ -420,6 +420,27 @@ test('POST /v1/party/return: VALIDATION but for the leader (and while off); ok {
   assertError(await s.back(7), 'VALIDATION', { message: 'Parties are off right now.' });
 });
 
+test('POST /v1/party/return {ref}: only while the party is in that lobby -- a late resend never takes the party out of a newer one; a ref that is no string is VALIDATION', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  ok(await s.join(8, { invite: await s.mint(7) }));
+  await s.matchJoin(7, { mode: 'quickplay' });
+  const lobby = [...s.reg.lobbies.values()][0];
+  await s.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME'));
+  for (const ref of [12, '', 'x'.repeat(65), {}]) {
+    assertError(await s.call('POST', '/v1/party/return', { uid: 7, body: { ref } }), 'VALIDATION', { message: "Send the lobby's ref, or none." });
+  }
+  const other = ok(await s.call('POST', '/v1/party/return', { uid: 7, body: { ref: 'aaaaaaaaaaaa' } }));
+  assert.equal(other.party.lobby.ref, lobby.ref, 'another lobby\'s ref: nothing done');
+  assert.equal(ok(await s.poll(8)).party.call.ref, lobby.ref);
+  const d = ok(await s.call('POST', '/v1/party/return', { uid: 7, body: { ref: lobby.ref } }));
+  assert.equal('lobby' in d.party, false, 'its own lobby\'s ref: out of it');
+  const again = ok(await s.call('POST', '/v1/party/return', { uid: 7, body: { ref: lobby.ref, extra: 1 } }));
+  assert.equal('lobby' in again.party, false, 'sent again: nothing more to do');
+  assert.equal('lobby' in ok(await s.call('POST', '/v1/party/return', { uid: 7, body: { ref: null } })).party, false);
+});
+
 test('POST /v1/party/away: ok {} (in no party, flags off); mates\' views show away until the next poll; the leader\'s match/join is PARTY_AWAY meanwhile', async (t) => {
   const s = await start(t);
   assert.deepEqual(ok(await s.away(9)), {}, 'in no party');

@@ -3,7 +3,7 @@
 //   POST /v1/party/join    🔒 {friend: <user_id>} | {invite: <id>} -> {party} | {party: null}
 //   POST /v1/party/leave   🔒 {}                                    -> {}
 //   POST /v1/party/kick    🔒 {user_id}                             -> {party}
-//   POST /v1/party/return  🔒 {}                                    -> {party}
+//   POST /v1/party/return  🔒 {ref?}                                -> {party}
 //   POST /v1/party/away    🔒 {}                                    -> {}
 // None is a multiplayer route (gates 4 and 5 do not apply). Taking a seat in the party's lobby is
 // POST /v1/match/join {mode: "join_party"} (match.js, the registry); the party itself is the registry's
@@ -45,8 +45,10 @@
 // POST /v1/party/kick {user_id}: VALIDATION for a user_id that is no user id, while parties are off, unless the caller
 //   leads a party, or unless user_id is another of its members; else that member goes (`kicked`), and the answer is the
 //   caller's view of the party (null when it ended: a party of one). Not limited (gap-fill: the leader's alone).
-// POST /v1/party/return (BRING PARTY): VALIDATION while parties are off or unless the caller leads a party; else the
-//   party leaves its lobby (nothing to do when it holds no seat), and the answer is the caller's view.
+// POST /v1/party/return {ref?} (BRING PARTY): VALIDATION for a ref that is no string (or empty, or over REF_MAX), while
+//   parties are off, or unless the caller leads a party; else the party leaves its lobby -- nothing to do when it holds
+//   no seat, or, given ref, when its lobby's ref is not that one (a return sent again late never takes the party out of
+//   a newer lobby) -- and the answer is the caller's view.
 // POST /v1/party/away: ok {} in a party or not, flags or not; RATE_LIMITED past AWAYS_PER_HOUR (party-away-uid, as
 //   leave): the caller's app is away until its next poll.
 
@@ -60,6 +62,8 @@ const { INVITES_OFF } = require('./invites');
 const HOUR_MS = 60 * 60 * 1000;
 const JOINS_PER_HOUR = 300;
 const LEAVES_PER_HOUR = 300;
+// The longest `ref` party/return reads (a lobby's ref is 12 characters).
+const REF_MAX = 64;
 const AWAYS_PER_HOUR = 300;
 
 function partiesOn(config) {
@@ -157,7 +161,11 @@ function registerPartyRoutes(router, {
   }));
 
   router.post('/party/return', requireSession, route(async (req, res) => {
-    const r = await match.returnParty(req.session.uid);
+    const ref = body(req).ref;
+    if (ref !== undefined && ref !== null && (typeof ref !== 'string' || ref === '' || ref.length > REF_MAX)) {
+      fail('VALIDATION', { message: "Send the lobby's ref, or none." });
+    }
+    const r = await match.returnParty(req.session.uid, typeof ref === 'string' ? ref : null);
     if (r.result === 'error') fail(r.code, r.opts || {});
     sendOk(res, { party: social.partyView(req.session.uid) });
   }));

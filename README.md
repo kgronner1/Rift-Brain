@@ -875,7 +875,7 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
 - **Routes** (🔒, not multiplayer routes): `POST /v1/party/join {friend: <user_id>} | {invite: <id>}` -> `{party}` (the
   caller's view of it, as the long-poll's) or `{party: null}` (the inviter cannot have a party: the client follows as
   before, `join_user`); `POST /v1/party/leave` -> `{}`; `POST /v1/party/kick {user_id}` -> `{party}`;
-  `POST /v1/party/return` -> `{party}`; `POST /v1/party/away` -> `{}`. Leave and away answer in a party or not, flags or
+  `POST /v1/party/return {ref?}` -> `{party}`; `POST /v1/party/away` -> `{}`. Leave and away answer in a party or not, flags or
   not, each `RATE_LIMITED` past 300 an hour (`party-leave-uid`, `party-away-uid`); kick and return are `VALIDATION` while parties are off or unless the caller leads one
   ("You don't lead a party."), and kick also for a `user_id` that is not another member ("That pilot isn't in your
   party.").
@@ -925,9 +925,12 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   of a friendship (a member who came by that friend's in-app invite; `removed`); an account's delete. A leader leaving
   passes the lead to the lowest slot not away, else the lowest slot; slots stay. A party left with one ends (`ended`
   for that one). Anyone in a lobby stays there. A party member holds (`registry.holds()`: the guest cull passes them).
-- **BRING PARTY / ABANDON:** `POST /v1/party/return` takes the party out of its lobby: the leader's reservations and
-  kept seat go, a seat they have taken stays theirs but no longer the party's (`parted`: not counted as the party's
-  lobby, not kept when it goes), every held seat goes.
+- **BRING PARTY / ABANDON:** `POST /v1/party/return {ref?}` takes the party out of its lobby: the leader's
+  reservations and kept seat go, a seat they have taken stays theirs but no longer the party's (`parted`: not counted
+  as the party's lobby, not kept when it goes), as does every member's seat there, and every held seat goes. Given
+  `ref` (the lobby the client left), nothing happens unless the party is still in that lobby: a return sent again late
+  never takes the party out of a newer one. A lead that passes keeps the party where it is: the new leader's own seats
+  in other lobbies are `parted` when they hold a seat in the party's.
 - **The view:** `GET /v1/me/social?party=1` (exactly `1`) marks the app as one with parties for 600 s and adds `party`,
   `null` outside one: `{id, leader, members: [{user_id, username, slot, presence, guest, with_leader, away}], lobby?:
   {ref, kind, state, players, bots, max, access, free}, call?: {ref, expires_in}}`, members by slot. `presence` as a

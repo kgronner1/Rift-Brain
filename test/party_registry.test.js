@@ -1012,3 +1012,23 @@ test('an away mark that comes once a member is already away by silence does not 
   await later(m, 1000, c);
   assert.equal(m.reg.parties.of(d.uid), null);
 });
+
+test('return {ref}: a late resend naming the lobby the party has left does not take it out of the newer one', async () => {
+  const m = makeRegistry();
+  const [a, b] = [player(), player()];
+  await makeParty(m, a, b);
+  const L = await takesSeat(m, a);
+  await takesHeld(m, b);
+  assert.deepEqual(await m.reg.returnParty(a.uid, L.ref), { result: 'ok' });
+  assert.equal('lobby' in view(m, b.uid), false);
+  await leaves(m, L, a);
+  await leaves(m, L, b);
+  const M = await takesSeat(m, a, { mode: 'create_private' });
+  assert.notEqual(M, L);
+  assert.deepEqual(await m.reg.returnParty(a.uid, L.ref), { result: 'ok' }, 'the old lobby\'s ref, resent late');
+  assert.equal(view(m, b.uid).lobby.ref, M.ref, 'still in the newer lobby');
+  assert.ok(heldOf(M, b.uid), 'b\'s call there stands');
+  assert.deepEqual(await m.reg.returnParty(b.uid, M.ref), { result: 'error', code: 'VALIDATION', opts: { message: NOT_LEADER } });
+  assert.deepEqual(await m.reg.returnParty(a.uid), { result: 'ok' }, 'no ref: out of whatever lobby');
+  assert.equal('lobby' in view(m, b.uid), false);
+});

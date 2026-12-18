@@ -104,7 +104,9 @@
 //   last time the brain heard from them) is removed, `inactive`.
 // - POST /v1/party/return (returnParty()): the party leaves its lobby. The leader's reservations and kept seat there go;
 //   a seat they took is marked `parted` (they are still connected until the game server says otherwise, so it stays a
-//   seat for presence and room, but is no longer the party's lobby, and is not kept when it goes); every held seat goes.
+//   seat for presence and room, but is no longer the party's lobby, and is not kept when it goes), and so is every
+//   member's seat there; every held seat goes. Given the ref of the lobby the client left, nothing happens unless the
+//   party is still in that one.
 // - flags.parties (or flags.friends) off: no held seats, no party room, no PARTY_AWAY, and the sweep ends every party
 //   (with no party_exit).
 //
@@ -1389,13 +1391,18 @@ function createMatchRegistry({
 
   // POST /v1/party/return by <leaderUid> (BRING PARTY): VALIDATION unless they lead a party; else the party leaves its
   // lobby: the leader's reservations and kept seat go, a seat they took is `parted` (see the header), and every held
-  // seat goes. Nothing to do when the party holds no seat.
-  function returnParty(leaderUid) {
+  // seat goes. Nothing to do when the party holds no seat, or, given <ref> (spec 2.9 as amended: the lobby the client
+  // left), when the party's lobby is not that one: a return sent again late never takes the party out of a newer lobby.
+  function returnParty(leaderUid, ref = null) {
     return locked(async () => {
       if (!partiesOn()) return err('VALIDATION', { message: PARTIES_OFF });
       const party = parties.ledBy(leaderUid);
       if (!party) return err('VALIDATION', { message: NOT_LEADER });
       const from = partyLobby(party);
+      if (ref !== null && (!from || from.ref !== ref)) {
+        logger.info(`[party] ${party.id}: a return from lobby ref ${ref} -- the party is ${from ? `in ${from.id}` : 'in none'}: nothing to do`);
+        return { result: 'ok' };
+      }
       for (const l of lobbies.values()) {
         for (const [seat, s] of [...l.seats]) {
           if (s.uid !== leaderUid || (s.call && s.call !== party.id)) continue;
