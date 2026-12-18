@@ -903,8 +903,10 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   <INVITER>'s party." (`details.update` `you`, action `open_store` "Update"), "<INVITER> needs to update Rift Jumpers
   first." (`them`, dismiss), "You and <INVITER> are on different builds of Rift Jumpers." (`both`, dismiss). A
   protocol not known (no poll naming one) refuses no one. `error.details` is new and additive (`src/contract/envelope.js`).
-- **join_party** (`POST /v1/match/join {mode: "join_party"}`): the seat held or kept for the caller as a 60 s
-  reservation, else a free seat in the party's lobby, else `LOBBY_FULL`; no lobby wait. `VALIDATION` "You're not in a
+- **join_party** (`POST /v1/match/join {mode: "join_party"}`): a seat of the caller's own in the party's lobby, seated
+  or reserved, again (a fresh reservation, never a second), else the seat held or kept for them as a 60 s
+  reservation, else a free seat there, else `LOBBY_FULL`; no lobby wait. Nothing changes before a refusal (the
+  caller's other reservations go only with the seat). `VALIDATION` "You're not in a
   party.", "You lead this party." (a leader without a kept seat) or "Parties are off right now."; `LOBBY_NOT_FOUND`
   "<NAME> isn't in a lobby right now."; `LOBBY_WRONG_VERSION`. Never refused for an INVITE ONLY lobby's policy. A
   leader takes their kept seat back this way, members away or not. `join_user {friend}` naming one's own leader is
@@ -916,10 +918,13 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   always fits. A member's own join (any mode but `join_party`) leaves the party first.
 - **Kept seats:** a member's seat in the party's lobby that goes (`player-left`, or a heartbeat no longer listing it)
   is kept for them as a held seat under a new seat id until they take it back, leave or are kicked. A leader's lapsed
-  reservation is not kept.
+  reservation is not kept. A member who cannot be given a seat there at all (their reservation lapsed unused and the
+  room went to bots or a stranger) leaves the party, `removed`.
 - **Away:** `POST /v1/party/away`, or no poll for 40 s (the hub's `ONLINE_MS`); any poll ends it. A member away for
-  `server.party_away_kick_sec` (default 120, 30..1800, counted from the away mark, else the last poll) is removed at the
-  sweep, `inactive`.
+  `server.party_away_kick_sec` (default 120, 30..1800, counted from the away mark, else the last poll; the earlier of
+  the two when the mark came once they were away by silence; never from before they joined) is removed at the sweep,
+  `inactive`. A poll refused `RATE_LIMITED` is still word from the app. A member who never saw their party (the
+  leader it was made around, with no poll since) gets no `party_exit` when it ends.
 - **Leaving:** LEAVE; KICK (`kicked`, `by` the leader's name; a seat of their own stays theirs); the away kick; a block
   between two members (the blocker goes, unless they lead, then the blocked one; `removed`; a mute is no block); the end
   of a friendship (a member who came by that friend's in-app invite; `removed`); an account's delete. A leader leaving
