@@ -902,6 +902,7 @@ function createMatchRegistry({
     if (!exit) parties.clearExit(uid);
     dropHeld(party, party.members.get(uid));
     const led = party.leader === uid;
+    const from = led ? partyLobby(party) : null;
     const gone = parties.remove(uid);
     if (exit && parties.saw(gone)) parties.setExit(uid, exit.reason, exit.by);
     logger.info(`[party] ${party.id}: ${uid} left (${why})`);
@@ -909,9 +910,27 @@ function createMatchRegistry({
       endParty(party, 'one member left');
       return true;
     }
-    if (led) logger.info(`[party] ${party.id}: the lead passed to ${parties.passLead(party)}`);
+    if (led) {
+      logger.info(`[party] ${party.id}: the lead passed to ${parties.passLead(party)}`);
+      if (from) stayIn(party, from);
+    }
     settleParty(party);
     return true;
+  }
+
+  // A lead change keeps the party in its lobby <L> (gap-fill, the review of 2026-12-17): when the new leader holds a
+  // seat there (their own, or one held for them), their own seats anywhere else are no longer the party's (`parted`),
+  // so a stale one in another lobby (a server that has not yet seen them leave) does not pull the party there. A new
+  // leader with no seat in <L> takes the party where they are, as before.
+  function stayIn(party, L) {
+    const uid = party.leader;
+    const h = heldOf(party, party.members.get(uid));
+    const there = (h && h.lobby === L) || [...L.seats.values()].some((s) => s.uid === uid && !s.call && s.parted !== party.id);
+    if (!there) return;
+    for (const l of lobbies.values()) {
+      if (l === L) continue;
+      for (const s of l.seats.values()) if (s.uid === uid && !s.call) s.parted = party.id;
+    }
   }
 
   // The sweep's part: flags off ends every party (no party_exit); a member away for server.party_away_kick_sec goes,
@@ -1342,6 +1361,9 @@ function createMatchRegistry({
         }
       }
       for (const m of party.members.values()) dropHeld(party, m);
+      // Every member's seat there is no longer the party's either (they are on their way to the menu): a lead that
+      // passes before they have left does not pull the party back in (gap-fill, the review of 2026-12-17).
+      if (from) for (const s of from.seats.values()) if (party.members.has(s.uid) && !s.call) s.parted = party.id;
       if (from) logger.info(`[party] ${party.id} returned from lobby ${from.id}`);
       settleParty(party);
       return { result: 'ok' };

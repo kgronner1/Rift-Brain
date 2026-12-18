@@ -871,3 +871,38 @@ test('a leave while in no party forgets no party_exit: a relaunch\'s start leave
   await m.reg.leaveParty(d.uid);
   assert.equal(m.reg.partyExitOf(d.uid).reason, 'kicked');
 });
+
+test('a lead change keeps the party in its lobby: a new leader called there, with a stale seat of their own elsewhere, does not pull the party into it; after BRING PARTY, a lead passing before the members have left does not pull it back', async () => {
+  const m = makeRegistry();
+  const [a, b, c] = [player({ uname: 'A' }), player({ uname: 'B' }), player({ uname: 'C' })];
+  const Z = await takesSeat(m, b, { mode: 'create_private' });
+  polled(m, a, b, c);
+  assert.equal((await accept(m, b, a)).result, 'ok');
+  assert.equal((await accept(m, c, a)).result, 'ok');
+  const L = await takesSeat(m, a);
+  await takesHeld(m, c);
+  assert.ok(heldOf(L, b.uid), 'b is called to L; Z still lists b');
+  await m.reg.leaveParty(a.uid);
+  const v = view(m, c.uid);
+  assert.deepEqual([v.leader, v.lobby.ref, 'call' in v], [b.uid, L.ref, false], 'b leads; the party stays in L; c, seated there, is not called');
+  assert.ok(heldOf(L, b.uid), 'b\'s held seat in L stays');
+  assert.notEqual(Z.ref, L.ref);
+  const r = await jp(m, b);
+  assert.equal(r.result, 'ok', JSON.stringify(r));
+  assert.equal(tokenOf(r.data, m.clock.t).lobby, L.id, 'the new leader takes their seat in L');
+  assert.equal(view(m, c.uid).lobby.ref, L.ref);
+
+  // BRING PARTY, then the leader leaves before the others have: the next leader's seat in L is no longer the party's.
+  const [x, y, z] = [player(), player(), player()];
+  await makeParty(m, x, y, z);
+  const M = await takesSeat(m, x);
+  await takesHeld(m, y);
+  await takesHeld(m, z);
+  assert.deepEqual(await m.reg.returnParty(x.uid), { result: 'ok' });
+  await m.reg.leaveParty(x.uid);
+  const w = view(m, z.uid);
+  assert.deepEqual([w.leader, 'lobby' in w, 'call' in w], [y.uid, false, false], 'y leads, in no lobby: not pulled back into M');
+  assert.deepEqual(await jp(m, z), { result: 'error', code: 'LOBBY_NOT_FOUND', opts: { message: `${y.uname} isn't in a lobby right now.` } });
+  await leaves(m, M, y);
+  assert.equal(heldOf(M, y.uid), null, 'y\'s seat there, dropped, is not kept');
+});
