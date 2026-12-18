@@ -39,14 +39,16 @@
 //   inviter's in-app invites to the caller (gap-fill: by a link too); {party: null} keeps them (the client follows by
 //   join_user next, and an INVITE ONLY lobby may need them). An invite link is never used up.
 //
-// POST /v1/party/leave: ok {} in a party or not, flags or not, and never limited (gap-fill: leaving must always work).
+// POST /v1/party/leave: ok {} in a party or not, flags or not; RATE_LIMITED past LEAVES_PER_HOUR (party-leave-uid,
+//   gap-fill: as generous as party/join's, so only a script meets it -- every leave a client sends is the player's or its
+//   outbox's).
 // POST /v1/party/kick {user_id}: VALIDATION for a user_id that is no user id, while parties are off, unless the caller
 //   leads a party, or unless user_id is another of its members; else that member goes (`kicked`), and the answer is the
 //   caller's view of the party (null when it ended: a party of one). Not limited (gap-fill: the leader's alone).
 // POST /v1/party/return (BRING PARTY): VALIDATION while parties are off or unless the caller leads a party; else the
 //   party leaves its lobby (nothing to do when it holds no seat), and the answer is the caller's view.
-// POST /v1/party/away: ok {} in a party or not, flags or not, never limited (gap-fill, as leave): the caller's app is
-//   away until its next poll.
+// POST /v1/party/away: ok {} in a party or not, flags or not; RATE_LIMITED past AWAYS_PER_HOUR (party-away-uid, as
+//   leave): the caller's app is away until its next poll.
 
 const { fail, sendOk } = require('../../contract/envelope');
 const friendStore = require('../../storage/friends');
@@ -57,6 +59,8 @@ const { INVITES_OFF } = require('./invites');
 
 const HOUR_MS = 60 * 60 * 1000;
 const JOINS_PER_HOUR = 300;
+const LEAVES_PER_HOUR = 300;
+const AWAYS_PER_HOUR = 300;
 
 function partiesOn(config) {
   const f = config().flags;
@@ -140,6 +144,7 @@ function registerPartyRoutes(router, {
   }));
 
   router.post('/party/leave', requireSession, route(async (req, res) => {
+    rateLimited(limiter.hit('party-leave-uid', String(req.session.uid), LEAVES_PER_HOUR, HOUR_MS));
     await match.leaveParty(req.session.uid);
     sendOk(res, {});
   }));
@@ -158,9 +163,10 @@ function registerPartyRoutes(router, {
   }));
 
   router.post('/party/away', requireSession, route(async (req, res) => {
+    rateLimited(limiter.hit('party-away-uid', String(req.session.uid), AWAYS_PER_HOUR, HOUR_MS));
     match.markAway(req.session.uid);
     sendOk(res, {});
   }));
 }
 
-module.exports = { registerPartyRoutes, partiesOn, JOINS_PER_HOUR };
+module.exports = { registerPartyRoutes, partiesOn, JOINS_PER_HOUR, LEAVES_PER_HOUR, AWAYS_PER_HOUR };

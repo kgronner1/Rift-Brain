@@ -876,7 +876,7 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   caller's view of it, as the long-poll's) or `{party: null}` (the inviter cannot have a party: the client follows as
   before, `join_user`); `POST /v1/party/leave` -> `{}`; `POST /v1/party/kick {user_id}` -> `{party}`;
   `POST /v1/party/return` -> `{party}`; `POST /v1/party/away` -> `{}`. Leave and away answer in a party or not, flags or
-  not, and are never limited; kick and return are `VALIDATION` while parties are off or unless the caller leads one
+  not, each `RATE_LIMITED` past 300 an hour (`party-leave-uid`, `party-away-uid`); kick and return are `VALIDATION` while parties are off or unless the caller leads one
   ("You don't lead a party."), and kick also for a `user_id` that is not another member ("That pilot isn't in your
   party.").
 - **party/join** checks, in order: the session; `VALIDATION` for the shape (exactly one of the two); `{party: null}`

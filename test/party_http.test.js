@@ -15,7 +15,7 @@ const { signSession, verify } = require('../src/auth/tokens');
 const { CODES } = require('../src/contract/codes');
 const { createSocialHub } = require('../src/social/hub');
 const { newInviteId } = require('../src/storage/invites');
-const { JOINS_PER_HOUR } = require('../src/routes/v1/party');
+const { JOINS_PER_HOUR, LEAVES_PER_HOUR, AWAYS_PER_HOUR } = require('../src/routes/v1/party');
 const { SOCIAL_POLLS_PER_HOUR } = require('../src/routes/v1/friends');
 const { ADMITTED_HOLD_MS, SEAT_RESERVATION_MS } = require('../src/match/registry');
 const { SESSION_KEY, JOIN_KEY, FP_A, FP_B, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
@@ -303,7 +303,7 @@ test('party/join: a block landing between the read and the join takes the joiner
   assert.deepEqual([...s.reg.parties.of(7).members.keys()], [7, 8]);
 });
 
-test('party/join is limited per account (party-join-uid); party/leave never is, answers {} in a party or not, flags or not', async (t) => {
+test('party/join is limited per account (party-join-uid); party/leave answers {} in a party or not, flags or not', async (t) => {
   const s = await start(t);
   ok(await s.poll(7));
   const id = await s.mint(7);
@@ -420,7 +420,7 @@ test('POST /v1/party/return: VALIDATION but for the leader (and while off); ok {
   assertError(await s.back(7), 'VALIDATION', { message: 'Parties are off right now.' });
 });
 
-test('POST /v1/party/away: ok {} always (in no party, flags off, never limited); mates\' views show away until the next poll; the leader\'s match/join is PARTY_AWAY meanwhile', async (t) => {
+test('POST /v1/party/away: ok {} (in no party, flags off); mates\' views show away until the next poll; the leader\'s match/join is PARTY_AWAY meanwhile', async (t) => {
   const s = await start(t);
   assert.deepEqual(ok(await s.away(9)), {}, 'in no party');
   ok(await s.poll(7));
@@ -453,6 +453,21 @@ test('a poll refused RATE_LIMITED is still word from the app: the member is not 
   s.advance(41 * 1000);
   ok(await s.poll(7));
   assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.away), [false, true], 'nothing for 41 s: away');
+});
+
+test('party/leave and party/away are limited per account as generously as party/join (party-leave-uid, party-away-uid), each its own count', async (t) => {
+  const s = await start(t);
+  for (let i = 0; i < LEAVES_PER_HOUR; i++) ok(await s.leave(8));
+  const r = await s.leave(8);
+  assertError(r, 'RATE_LIMITED');
+  assert.ok(r.body.error.retry.after_ms > 0);
+  for (let i = 0; i < AWAYS_PER_HOUR; i++) ok(await s.away(8));
+  assertError(await s.away(8), 'RATE_LIMITED');
+  ok(await s.leave(9));
+  ok(await s.away(9));
+  s.advance(60 * 60 * 1000);
+  ok(await s.leave(8));
+  ok(await s.away(8));
 });
 
 test('a leader\'s join_private into a lobby without a seat per member: LOBBY_FULL "That lobby doesn\'t have room for your party."', async (t) => {
