@@ -906,3 +906,18 @@ test('a lead change keeps the party in its lobby: a new leader called there, wit
   await leaves(m, M, y);
   assert.equal(heldOf(M, y.uid), null, 'y\'s seat there, dropped, is not kept');
 });
+
+test('the away kick with a clock that moves between reads: the last member, due as well, is still `inactive`, not `ended`', async () => {
+  const clock = { t: Date.UTC(2026, 9, 8, 12, 0, 0) };
+  const m = makeRegistry({ clock });
+  const [a, b] = [player(), player()];
+  await makeParty(m, a, b);
+  m.advance(DEFAULT_AWAY_KICK_SEC * 1000 + 5000);
+  const base = clock.t;
+  let reads = 0;
+  Object.defineProperty(clock, 't', { get() { reads++; return base + reads; }, configurable: true });
+  await m.reg.sweep();
+  Object.defineProperty(clock, 't', { value: base + reads + 1, writable: true, configurable: true });
+  assert.ok(reads > 1);
+  assert.deepEqual([m.reg.partyExitOf(a.uid).reason, m.reg.partyExitOf(b.uid).reason], ['inactive', 'inactive']);
+});

@@ -960,10 +960,11 @@ function createMatchRegistry({
       for (const uid of due) {
         if (parties.of(uid) === party) removeLocked(uid, `away for ${Math.round(kickMs / 1000)} s`, { reason: 'inactive' });
       }
-      // One left alone by the others' kicks, and away too long as well, was kicked too: `inactive`, not `ended`.
+      // One left alone by the others' kicks, and away too long as well, was kicked too: `inactive`, not `ended`. Every
+      // exit set in this sweep is at t or later (the clock read once above; setExit reads it again).
       for (const uid of due) {
         const e = parties.exits.get(uid);
-        if (e && e.reason === 'ended' && e.at === t) parties.setExit(uid, 'inactive');
+        if (e && e.reason === 'ended' && e.at >= t) e.reason = 'inactive';
       }
     }
     parties.prune();
