@@ -19,7 +19,8 @@
 //   from it for ONLINE_MS (no poll received: holding a seat is not hearing from it). Gap-fill: joining a party counts as
 //   hearing from the joiner's app (a guest who opens a link joins before their first poll, and is not away for it), and
 //   ends any away mark it had. A member is away since their away mark, else since the last time the brain heard from
-//   them, and never since before they joined (the away kick's clock).
+//   them (the earlier of the two when the mark came once they were away by silence), and never since before they
+//   joined (the away kick's clock).
 // - party_exit (spec 2.9, "The view"): why a player's last party ended for them, when it was not their own leave:
 //   {reason: inactive | kicked | removed | ended, by?, at}, kept EXIT_MS. Joining a party, or leaving one by their own
 //   hand, forgets it. A member who never saw their party (saw()) gets none.
@@ -147,9 +148,12 @@ function createParties({ now, windowMs, newId }) {
   // Since when away member <uid> is away: their away mark, else the last time the brain heard from them -- never before
   // they joined the party (gap-fill, the review of 2026-12-17): the leader a party is made around may have been in the
   // background for minutes (a link shared from another app), and has the whole away kick from the party's making.
+  // A mark that comes when they are already away by silence (ONLINE_MS without a word) does not restart the clock: the
+  // earlier of the two counts (gap-fill, the same review).
   function awaySince(uid) {
     const a = apps.get(uid);
-    const since = a && a.awayAt !== null ? a.awayAt : heardAt(uid);
+    const heard = heardAt(uid);
+    const since = a && a.awayAt !== null && a.awayAt - heard < ONLINE_MS ? a.awayAt : heard;
     const m = member(uid);
     return m ? Math.max(since, m.joinedAt) : since;
   }

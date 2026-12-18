@@ -987,3 +987,28 @@ test('a member who cannot be given a seat in the party\'s lobby (their reservati
   assert.match(m.logger.lines.join('\n'), new RegExp(`${c.uid} left \\(no seat for them in lobby ${L.id}\\)`));
   assert.ok(m.reg.parties.of(a.uid), 'the rest stay a party');
 });
+
+test('an away mark that comes once a member is already away by silence does not restart the kick: it counts from the last word', async () => {
+  const m = makeRegistry();
+  m.view.server.party_away_kick_sec = 60;
+  const [a, b] = [player(), player()];
+  await makeParty(m, a, b);
+  await later(m, 45 * 1000, a);
+  assert.equal(view(m, a.uid).members[1].away, true, 'b: 45 s without a word');
+  m.reg.markAway(b.uid);
+  await later(m, 14 * 1000, a);
+  assert.ok(m.reg.parties.of(b.uid), '59 s after b\'s last word');
+  await later(m, 1000, a);
+  assert.equal(m.reg.parties.of(b.uid), null, '60 s after the last word, not 60 s after the late mark');
+  assert.equal(m.reg.partyExitOf(b.uid).reason, 'inactive');
+
+  // A mark before the silence counts from the mark, as before.
+  const [c, d] = [player(), player()];
+  await makeParty(m, c, d);
+  await later(m, 20 * 1000, c, d);
+  m.reg.markAway(d.uid);
+  await later(m, 59 * 1000, c);
+  assert.ok(m.reg.parties.of(d.uid), '59 s after the mark');
+  await later(m, 1000, c);
+  assert.equal(m.reg.parties.of(d.uid), null);
+});
