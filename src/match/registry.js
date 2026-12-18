@@ -846,10 +846,14 @@ function createMatchRegistry({
 
   // Settles <party> against its lobby: a held seat anywhere else, or of a member seated there, goes; every member not
   // seated there holds one there, made while it has room, its window renewed when it runs out (the call made again). The
-  // leader's own is only ever a kept one (it is what keeps the party's lobby when they have no seat of their own).
+  // leader's own is only ever a kept one (it is what keeps the party's lobby when they have no seat of their own). A
+  // member who needs one where there is no room leaves the party, `removed` (gap-fill, the review of 2026-12-17: the
+  // party is one place, so no member waits on the menu while it is in a lobby; it happens only when a member's
+  // reservation lapsed unused and the room went meanwhile, to bots or a stranger).
   function settleParty(party) {
     const L = partyLobby(party);
     const t = now();
+    const noRoom = [];
     for (const m of parties.bySlot(party)) {
       let h = heldOf(party, m);
       if (!h) m.call = null;
@@ -863,9 +867,16 @@ function createMatchRegistry({
         if (h.s.expiresAt <= t) h.s.expiresAt = t + ADMITTED_HOLD_MS;
         continue;
       }
-      if (m.uid === party.leader || !hasRoom(L)) continue;
+      if (m.uid === party.leader) continue;
+      if (!hasRoom(L)) {
+        noRoom.push(m.uid);
+        continue;
+      }
       holdSeat(party, m, L);
       logger.info(`[party] ${party.id}: ${m.uid} called to lobby ${L.id}`);
+    }
+    for (const uid of noRoom) {
+      if (parties.of(uid) === party) removeLocked(uid, `no seat for them in lobby ${L.id}`, { reason: 'removed' });
     }
   }
 

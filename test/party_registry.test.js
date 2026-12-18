@@ -971,3 +971,19 @@ test('join_party by a caller already seated or reserved in the party\'s lobby: t
   assert.deepEqual(seatsOf(L, c.uid).map((s) => [s.status, s.expiresAt]), [['reserved', m.clock.t + SEAT_RESERVATION_MS]]);
   assert.equal(L.seats.size, 3);
 });
+
+test('a member who cannot be given a seat in the party\'s lobby (their reservation lapsed unused, bots took the room) leaves the party, `removed`', async () => {
+  const m = makeRegistry();
+  const [a, b, c] = [player(), player(), player()];
+  await makeParty(m, a, b, c);
+  const L = await takesSeat(m, a);
+  await takesHeld(m, b);
+  assert.equal((await jp(m, c)).result, 'ok', 'c takes the call: a 60 s reservation');
+  await m.reg.heartbeat(L.id, { ...beat(L, 'INGAME', { bots: 2 }), admits_spectators: true });
+  await later(m, SEAT_RESERVATION_MS + 1000, a, b, c);
+  assert.equal(m.reg.parties.of(c.uid), null, 'no room for c: out of the party');
+  assert.equal(m.reg.partyExitOf(c.uid).reason, 'removed');
+  assert.deepEqual(view(m, b.uid).members.map((x) => x.user_id), [a.uid, b.uid]);
+  assert.match(m.logger.lines.join('\n'), new RegExp(`${c.uid} left \\(no seat for them in lobby ${L.id}\\)`));
+  assert.ok(m.reg.parties.of(a.uid), 'the rest stay a party');
+});
