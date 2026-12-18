@@ -104,9 +104,10 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
     // The hub first: its friends' held polls then read the database again before the seat's going could answer them.
     if (social) social.userDeleted(uid);
     if (match) {
-      await match.releasePlayer(uid);
-      // RJ 604: a deleted account leaves its party (a leader's passes the lead).
+      // RJ 604: a deleted account leaves its party first (a leader's passes the lead while their seat still says where
+      // the party is), so no drain between the two steps holds a seat for them again.
       if (typeof match.leaveParty === 'function') await match.leaveParty(uid, 'account deleted');
+      await match.releasePlayer(uid);
     }
     sendOk(res, {});
   }));
