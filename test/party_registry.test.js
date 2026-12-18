@@ -855,3 +855,19 @@ test('a party made around an inviter long in the background: their away kick cou
   await m.reg.leaveParty(y.uid);
   assert.deepEqual([m.reg.partyExitOf(x.uid), m.reg.partyExitOf(y.uid)], [null, null]);
 });
+
+test('a leave while in no party forgets no party_exit: a relaunch\'s start leave keeps "Kicked for inactivity." and a kick', async () => {
+  const m = makeRegistry();
+  const [a, b, c, d] = [player(), player(), player(), player()];
+  await makeParty(m, a, b, c);
+  m.reg.markAway(b.uid);
+  for (let i = 0; i < 5; i++) await later(m, 30 * 1000, a, c);
+  assert.equal(m.reg.partyExitOf(b.uid).reason, 'inactive');
+  assert.equal(await m.reg.leaveParty(b.uid), false, 'the relaunch\'s start leave: in no party');
+  assert.equal(m.reg.partyExitOf(b.uid).reason, 'inactive', 'still there for its first poll');
+  polled(m, d);
+  assert.equal((await accept(m, d, a)).result, 'ok');
+  await m.reg.kickParty(a.uid, d.uid);
+  await m.reg.leaveParty(d.uid);
+  assert.equal(m.reg.partyExitOf(d.uid).reason, 'kicked');
+});

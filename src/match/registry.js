@@ -893,12 +893,13 @@ function createMatchRegistry({
   }
 
   // Takes <uid> out of their party, if any: their held seat goes, a seat of their own stays. exit: their party_exit
-  // ({reason, by?}), or null for their own leave (any earlier party_exit is forgotten then). A leader's going passes the
-  // lead; a party left with one member ends. Returns whether they were in one.
+  // ({reason, by?}), or null for their own leave (any earlier party_exit is forgotten then; a leave while in no party
+  // forgets nothing: a relaunch's start leave must not wipe "Kicked for inactivity."). A leader's going passes the lead;
+  // a party left with one member ends. Returns whether they were in one.
   function removeLocked(uid, why, exit = null) {
     const party = parties.of(uid);
-    if (!exit) parties.clearExit(uid);
     if (!party) return false;
+    if (!exit) parties.clearExit(uid);
     dropHeld(party, party.members.get(uid));
     const led = party.leader === uid;
     const gone = parties.remove(uid);
