@@ -38,6 +38,9 @@ const SPEC_4_3 = {
   // RJ 604, additive (Wobble Planet specs/friends.md, 2.9).
   PARTY_FULL: ['never', 'request', 'dismiss'],
   PARTY_UNAVAILABLE: ['never', 'request', 'dismiss'],
+  PARTY_MATCH_FULL: ['never', 'request', 'dismiss'],
+  PARTY_OTHER_VERSION: ['never', 'request', 'dismiss'], // open_store when the joiner must update: the brain picks
+  PARTY_AWAY: ['never', 'request', 'dismiss'],
   HANDSHAKE_UNSUPPORTED: ['never', 'multiplayer', 'open_store'],
   WIRE_MISMATCH: ['never', 'multiplayer', 'open_store'], // dismiss when the client is newer
   JOIN_TOKEN_INVALID: ['never', 'request', 'retry'],
@@ -99,10 +102,13 @@ test('RJ 602: LOBBY_INVITE_ONLY has spec 2.8\'s status and default text', () => 
   assert.deepEqual([e.status, e.message, e.channels], [403, 'That lobby is invite only. Ask a friend in it to invite you.', ['http']]);
 });
 
-test('RJ 604: PARTY_FULL and PARTY_UNAVAILABLE have spec 2.9\'s status and default text', () => {
+test('RJ 604: the party codes have spec 2.9\'s status and default text', () => {
   const table = {
     PARTY_FULL: [409, 'That party is full (4 pilots).'],
     PARTY_UNAVAILABLE: [403, "You can't join that party."],
+    PARTY_MATCH_FULL: [409, "That party's match is full. Try again when a seat opens."],
+    PARTY_OTHER_VERSION: [409, "You're on a different version of Rift Jumpers."],
+    PARTY_AWAY: [409, "Can't start or join a match with party members away."],
   };
   for (const [code, [status, message]] of Object.entries(table)) {
     assert.deepEqual([CODES[code].status, CODES[code].message, CODES[code].channels], [status, message, ['http']], code);
@@ -149,6 +155,18 @@ test('the error envelope is exactly {result, error:{code, message, title?, retry
   const r = buildError('RATE_LIMITED', { retry: { kind: 'after', after_ms: 1500.4 } }, { ref: 'r-3' });
   assert.deepEqual(r.body.error.retry, { kind: 'after', after_ms: 1500 });
   assert.equal(r.headers['Retry-After'], '2');
+});
+
+test('RJ 604, additive: error.details only when a route gives it, after action -- strings, finite numbers and booleans', () => {
+  const e = buildError('PARTY_OTHER_VERSION', {
+    message: 'Update Rift Jumpers to join nova\'s party.', action: { kind: 'open_store', label: 'Update' },
+    details: { update: 'you', n: 2, ok: true, bad: { x: 1 }, inf: Infinity, nil: null },
+  }, { ref: 'r-4' }).body.error;
+  assert.deepEqual(Object.keys(e), ['code', 'message', 'retry', 'scope', 'action', 'details', 'ref']);
+  assert.deepEqual([e.action, e.details], [{ kind: 'open_store', label: 'Update' }, { update: 'you', n: 2, ok: true }]);
+  for (const details of [undefined, null, [], 'you', {}, { bad: {} }]) {
+    assert.equal('details' in buildError('PARTY_OTHER_VERSION', { details }).body.error, false, JSON.stringify(details));
+  }
 });
 
 test('the queued envelope is exactly {result, queued:{ticket, kind, position, eta_sec, poll_after_ms, expires_in_sec, message}}', () => {

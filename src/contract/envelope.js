@@ -1,7 +1,7 @@
 'use strict';
 // The /v1 response envelope (spec 4.2): every response is one of
 //   { result: "ok",     data: {...} }                      200
-//   { result: "error",  error: { code, message, title?, retry, scope, action, ref } }   4xx/5xx
+//   { result: "error",  error: { code, message, title?, retry, scope, action, details?, ref } }   4xx/5xx
 //   { result: "queued", queued: { ticket, kind, position, eta_sec, poll_after_ms, expires_in_sec, message } }  202
 // The client keys on the body; HTTP status is for logs and proxies.
 
@@ -17,7 +17,9 @@ class ApiError extends Error {
 }
 
 // Routes raise fail('LOBBY_FULL') or fail('VALIDATION', { message }); the registry fills the rest.
-// opts: message, title, retry ({kind, after_ms?}), scope, action ({kind, label?, url?}), status.
+// opts: message, title, retry ({kind, after_ms?}), scope, action ({kind, label?, url?}), status, details.
+// details (RJ 604, additive: Wobble Planet specs/friends.md 2.9, PARTY_OTHER_VERSION's details.update): a flat object of
+// strings, numbers and booleans a client may read beside the code; sent as error.details only when given.
 function fail(code, opts = {}) {
   throw new ApiError(code, opts);
 }
@@ -32,6 +34,17 @@ function copyAction(a) {
   if (typeof a.label === 'string' && a.label !== '') out.label = a.label;
   if (typeof a.url === 'string' && a.url !== '') out.url = a.url;
   return out;
+}
+
+// An error's details: its string, finite number and boolean fields, or null for none.
+function copyDetails(d) {
+  if (d === null || typeof d !== 'object' || Array.isArray(d)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(d)) {
+    if (typeof v === 'string') out[k] = clampMessage(v);
+    else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[k] = v;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 function copyRetry(r) {
@@ -63,6 +76,8 @@ function buildError(code, opts = {}, { ref, messages } = {}) {
   error.retry = copyRetry(retry);
   error.scope = opts.scope || reg.scope;
   error.action = copyAction(action);
+  const details = copyDetails(opts.details);
+  if (details) error.details = details;
   error.ref = ref || '';
 
   const headers = {};

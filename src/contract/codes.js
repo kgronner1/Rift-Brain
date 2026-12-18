@@ -233,6 +233,36 @@ const CODES = Object.freeze({
     scope: 'request',
     action: { kind: 'dismiss' },
   },
+  // POST /v1/party/join while the party is in a lobby with no free seat for the joiner. The brain's text names the
+  // leader ("<LEADER>'s match is full. Try again when a seat opens.").
+  PARTY_MATCH_FULL: {
+    status: 409,
+    channels: ['http'],
+    message: "That party's match is full. Try again when a seat opens.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // POST /v1/party/join on another protocol than the party's. The brain's text says who must update, and so does
+  // details.update ("you", "them", "both"); the action is open_store (label Update) when the joiner must, else dismiss.
+  // Gap-fill: the registry's default is dismiss (two of the three cases, and the neutral default text names nobody).
+  PARTY_OTHER_VERSION: {
+    status: 409,
+    channels: ['http'],
+    message: "You're on a different version of Rift Jumpers.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // A party's leader starting or joining a match (POST /v1/match/join, any mode but join_party) while a member is away.
+  PARTY_AWAY: {
+    status: 409,
+    channels: ['http'],
+    message: "Can't start or join a match with party members away.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
   INTERNAL: {
     status: 500,
     channels: ['http'],

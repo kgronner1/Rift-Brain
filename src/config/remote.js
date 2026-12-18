@@ -11,7 +11,7 @@
 // Node 16 has no global fetch: the default fetcher is https.get.
 
 const https = require('https');
-const { floorFor, RATE_LIMITS, GUEST_CULL_DAYS } = require('./remoteSchema');
+const { floorFor, RATE_LIMITS, GUEST_CULL_DAYS, PARTY_AWAY_KICK_SEC } = require('./remoteSchema');
 
 const POLL_MS = 30 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
@@ -41,6 +41,7 @@ function defaultView(env) {
         feedback_per_min_ip: 10, feedback_per_day_ip: 200, guest_per_day_ip: 20 },
       feedback_sheet_per_day: 1000,
       guest_cull_days: 7,
+      party_away_kick_sec: 120,
     },
   };
 }
@@ -156,6 +157,7 @@ function mergeDocument(prev, doc) {
     } else if ('rate_limits' in s) reject('server.rate_limits', 'must be an object');
     takeInt(s, 'feedback_sheet_per_day', view.server, 'feedback_sheet_per_day', 0, 100000, 'server.feedback_sheet_per_day');
     takeInt(s, 'guest_cull_days', view.server, 'guest_cull_days', ...GUEST_CULL_DAYS, 'server.guest_cull_days');
+    takeInt(s, 'party_away_kick_sec', view.server, 'party_away_kick_sec', ...PARTY_AWAY_KICK_SEC, 'server.party_away_kick_sec');
   } else if ('server' in doc) reject('server', 'must be an object');
 
   return { view, rejected };
