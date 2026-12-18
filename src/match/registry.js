@@ -82,9 +82,11 @@
 //   tickets (gap-fill: their own waits are moot once the party decides where they go). Nothing under the lock touches
 //   the database: the route reads the blocks against the members before (PARTY_UNAVAILABLE) and again after the join
 //   (partyMates()), taking the joiner out again when one landed meanwhile.
-// - join_party: the caller's held or kept seat (kept through join()'s releasePlayer, then a 60 s reservation), else a
-//   free seat there (seatable with room), else LOBBY_FULL; no lobby wait. Never refused for a lobby's policy. The
-//   leader may take back a kept seat of their own.
+// - join_party: a seat of the caller's own there, seated or reserved (a stale retry: that seat again, a fresh
+//   reservation, never a second), else their held or kept seat (then a 60 s reservation), else a free seat there
+//   (seatable with room), else LOBBY_FULL; no lobby wait. Never refused for a lobby's policy. The leader may take back a
+//   kept seat of their own. Every refusal comes before anything changes: the caller's other reservations go only once
+//   the seat is theirs.
 // - The leader's own joins (every mode but join_party): PARTY_AWAY while another member is away (before anything
 //   changes); then only where every member fits: Quickplay counts every member (seatsFor()); a join_private, a
 //   join_user (a seat, its lobby wait, a follow that resolves) needs a free seat for each member who holds none there
@@ -792,6 +794,21 @@ function createMatchRegistry({
     return best;
   }
 
+  // The seat id of user <uid>'s own seat in <lobby> (seated or reserved; not one held for them, not one their party
+  // <party> returned from), the newest as seatLobbies() ranks them, or null.
+  function ownSeatIn(lobby, uid, party) {
+    let best = null;
+    let rank = -Infinity;
+    for (const [seat, s] of lobby.seats) {
+      if (s.uid !== uid || s.call || s.parted === party.id) continue;
+      if (best === null || seatRank(s) > rank) {
+        best = seat;
+        rank = seatRank(s);
+      }
+    }
+    return best;
+  }
+
   // Member <m>'s held seat (a call or a kept seat), while it is still there: {lobby, seat, s}, else null.
   function heldOf(party, m) {
     if (!m || !m.call) return null;
@@ -1123,9 +1140,9 @@ function createMatchRegistry({
         if (mine.leader !== p.uid) removeLocked(p.uid, `their own ${mode}`);
         else if (partiesOn() && someoneAway(mine, p.uid)) return err('PARTY_AWAY');
       }
-      // join_party takes the seat held for the caller; every other join gives it up, as any reservation.
-      const kept = mode === 'join_party' ? heldFor(p.uid) : null;
-      releasePlayer(p.uid, kept);
+      // Every join but join_party gives up the caller's reservations (a seat held for them included); join_party does
+      // so only once it is sure of its seat (nothing changes before its refusals).
+      if (mode !== 'join_party') releasePlayer(p.uid);
       const who = { uid: p.uid, uname: p.uname, install: p.install, wire: p.wire, fp: p.fp };
 
       if (mode === 'join_private') {
@@ -1177,17 +1194,30 @@ function createMatchRegistry({
       }
 
       // RJ 604: a party member (or a leader taking back their kept seat) into the party's lobby (specs/friends.md, 2.9).
+      // Every refusal comes before anything changes; the caller's other reservations go only with a seat in hand.
       if (mode === 'join_party') {
-        const party = parties.of(p.uid);
         if (!partiesOn()) return err('VALIDATION', { message: PARTIES_OFF });
+        const party = parties.of(p.uid);
         if (!party) return err('VALIDATION', { message: NOT_IN_PARTY });
+        const kept = heldFor(p.uid);
         if (party.leader === p.uid && !kept) return err('VALIDATION', { message: PARTY_LEADER });
         parties.noteCall(p.uid, p);
         const l = partyLobby(party);
         if (!l) return err('LOBBY_NOT_FOUND', { message: notInLobby(party) });
         if (l.wire !== p.wire || l.fp !== p.fp) return err('LOBBY_WRONG_VERSION');
         const m = party.members.get(p.uid);
+        // A caller already seated or reserved there (a stale retry) gets that seat again, a fresh reservation, never a
+        // second one.
+        const own = ownSeatIn(l, p.uid, party);
+        if (own) {
+          dropHeld(party, m);
+          releasePlayer(p.uid, { lobby: l, seat: own });
+          l.seats.get(own).status = 'reserved';
+          followInto(l, p.uid);
+          return { result: 'ok', data: joinData(l, own, { ...who, host: false }) };
+        }
         if (kept && kept.lobby === l) {
+          releasePlayer(p.uid, kept);
           const s = l.seats.get(kept.seat);
           delete s.call;
           delete s.kept;
@@ -1198,6 +1228,7 @@ function createMatchRegistry({
         }
         if (seatable(l) && hasRoom(l) && !inGrace()) {
           dropHeld(party, m);
+          releasePlayer(p.uid);
           const seat = reserve(l, who, SEAT_RESERVATION_MS);
           followInto(l, p.uid);
           return { result: 'ok', data: joinData(l, seat, { ...who, host: false }) };

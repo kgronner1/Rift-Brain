@@ -22,8 +22,9 @@
 // Exactly one of `invite` and `friend`: both or neither is VALIDATION. flags.invites governs only the link half.
 // join_party (RJ 604; Wobble Planet specs/friends.md, 2.9): a party member into the party's lobby: AUTH_INVALID; then
 // the registry (VALIDATION while parties are off, outside a party, or for its leader without a kept seat;
-// LOBBY_NOT_FOUND "<name> isn't in a lobby right now."; LOBBY_WRONG_VERSION; the seat held or kept for them as a 60 s
-// reservation, else a free seat, else LOBBY_FULL; no lobby wait). Guests may.
+// LOBBY_NOT_FOUND "<name> isn't in a lobby right now."; LOBBY_WRONG_VERSION; a seat of their own there again (seated or
+// reserved: a fresh reservation, never a second), else the seat held or kept for them as a 60 s reservation, else a
+// free seat, else LOBBY_FULL; no lobby wait; nothing changes before a refusal). Guests may.
 // RJ 604, every other mode: a party member's join takes them out of the party first (join_user {friend} naming their
 // own leader is join_party); the leader's is PARTY_AWAY while a member is away, then only into a lobby with a free seat
 // for each member (LOBBY_FULL "That lobby doesn't have room for your party."; Quickplay counts every member).
