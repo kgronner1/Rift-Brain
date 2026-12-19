@@ -50,12 +50,14 @@ src/match/host.js       the box side: UDP port test, starting and stopping game 
 src/routes/internal/    the internal API, game server -> brain, on 127.0.0.1:INTERNAL_PORT (RJ 466)
 src/match/ports.js      which game port is free
 src/match/process.js    spawning and killing game server processes
-src/storage/            today's storage.js, split by table; payloadLedger.js is the payload ledger (RJ 587)
+src/storage/            today's storage.js, split by table; payloadLedger.js is the payload ledger (RJ 587); shop.js the
+                        shop's purchases, unlocks and loadouts (RJ 601)
 src/routes/legacy/      today's routes, unchanged in path and shape; served only by the legacy brain (RJ 494)
 src/migrate.js          schema migrations (see "Migrations")
 src/config/remoteSchema.js  the remote config document's rules (RJ 463)
 src/config/remote.js    the brain's copy of its remote config document, read every 30 s (RJ 465)
-src/contract/           the /v1 envelope and the error code registry (RJ 465); payload.js, the ledger's entry rules (RJ 587)
+src/contract/           the /v1 envelope and the error code registry (RJ 465); payload.js, the ledger's entry rules (RJ 587);
+                        shop.js and shopCatalog.json, the shop's catalog and its rules (RJ 601)
 src/middleware/         /v1's request id, client-header gates, session auth, rate limits, errors (RJ 465)
 src/auth/               tokens (sign/verify, the lobby key) and device credentials (RJ 465)
 src/routes/v1/          API v1 (RJ 465); /v1/match/join and /v1/queue's lobby kind (RJ 466); its admission kind (RJ 468)
@@ -120,6 +122,8 @@ npm run migrate -- --status      # list applied and pending, change nothing
 | `0009_payload_ledger.sql` | the `payload_ledger` table: one row per payload change, unique per (user, entry id), cascading on the user's delete; no backfill (RJ 587) |
 | `0010_rj585_mode_wins.sql` | `user_stats.mp_num_stock_matches_won_alltime`, `mp_num_domination_matches_won_alltime` and `mp_num_time_matches_won_alltime`, after `mp_num_matches_won_alltime`, NOT NULL DEFAULT 0; no backfill (RJ 585) |
 | `0011_rj585_accolades.sql` | 3 accolade columns in both accolade tables: `GlovesOff`, `WolvesatBay`, `WhosHouse` (RJ 585) |
+| `0012_friends.sql` | `friendships` and `user_blocks` (RJ 496): "Friends (RJ 496)" |
+| `0013_rj601_shop.sql` | `user_item_unlocks`, `user_items` and `user_loadout`, `user_id` typed from `users.user_id` as 0009's; each cascading on the user's delete, `user_items` on its ledger row and `user_loadout` on its item (RJ 601) |
 
 **A new accolade** is a migration and nothing else (0008, 0011): a column named by the client's `Accolade.key` (its title
 less every character but a letter) in `user_accolades` -- `int(10) unsigned NOT NULL DEFAULT 0`, its earn count -- and
@@ -280,6 +284,7 @@ backfill) plus the account's rows. The contract is Wobble Planet's RJ 587 spec, 
   | `accolade` | `accolade:<key>`, a `user_accolades` column | 50, 100, 250, 500 or 1000 | a client or a game server |
   | `carry` | `carry` | an integer 0..100000 | a client |
   | `legacy_sync` | `legacy:` + 24 hex | the brain's own (the single-player sync, below) | nobody |
+  | `purchase` | `purchase:<item id>` | minus the item's price (the brain's own: "The shop (RJ 601)") | nobody |
 
   A ref is at most 64 characters. `carry` brings an install's balance to an account that was not tracking it (a new account,
   or a signed-in install's first contact after updating). It credits `max(0, amount - the balance at its place in the
@@ -304,12 +309,15 @@ backfill) plus the account's rows. The contract is Wobble Planet's RJ 587 spec, 
   absolute values. When the client's stamp wins (today's rule), each is written as `GREATEST(current, sent)`, never lower, so
   an absolute sync cannot erase a server credit. Any rise is one `legacy_sync` row in the same transaction: its `amount` is
   `currency_amount`'s rise, 0 when only the all-time total rose. The ledger build sends neither key. Everything else about the
-  sync is unchanged. The branch can go once the alpha floor is past 0.2.0.
+  sync is unchanged. The branch can go once the alpha floor is past 0.2.0. **An account that has bought in the shop
+  (RJ 601) takes no currency from it:** neither key is written and no row, the `sp_` keys are written and the row
+  restamped as ever (a device holding a balance from before a purchase would otherwise give the spend back).
 - **A wager must go through the ledger.** `/internal/v1/match/results`' `currencyDelta` (the unbuilt wager, always 0 today)
   still adds to `currency_amount` directly, outside it.
 - **The log:** `[payload] user <id> (client|server): <n> applied, <n> duplicate, <n> rejected, <n> deferred; balance <n>`
   for each call that sends entries (an empty read has only its request line), and `[payload] user <id>: a legacy
-  single-player sync raised the balance by <n> (<ref>)`.
+  single-player sync raised the balance by <n> (<ref>)`, and for an account that has bought, `[payload] user <id>: a legacy
+  single-player sync's currency was not taken: the account has bought in the shop (it sent <n>; the brain holds <m>)`.
 - **To see an account's:** `SELECT ref, source, amount, balance_after, created_at FROM payload_ledger WHERE user_id = <id>
   ORDER BY id`. The account's delete and the guest cull take its rows (`USER_TABLES`, and the foreign key cascades); the dev
   scrub keeps them.
@@ -321,6 +329,73 @@ against its rows, and the delete and the cascade; and the races, each held open 
 single-player sync, landing between match results' read and write; a credit inside a legacy sync; two devices' credits at
 once; a delete after the account check; an account with no `user_stats` row. `test/account_delete.db.test.js`, `test/guests.db.test.js` and
 `ops/db/test/scrub_snapshot.sh` hold ledger rows too.
+
+### The shop (RJ 601)
+
+Players spend payload on cosmetics. The contract is Wobble Planet's `specs/shop.md` (RJ 601), additive to spec section 4;
+Kyler co-owns it. The brain holds what an account owns and has equipped; the client draws it.
+
+- **The catalog** is `src/contract/shopCatalog.json`, shipped with the code (no remote config, no admin route):
+  `{schema: 1, items: [{id, category, source, price, accolade_key?}]}`. `id` is `^[a-z][a-z0-9_]{2,39}$`, unique;
+  `category` one of the eight slots (`ship_decor`, `ship_vfx`, `ship_sfx`, `card_frame`, `menu_star`, `menu_background`,
+  `menu_planets`, `menu_dressing`); `source` `shop` (buy it any time) or `accolade` (earn `accolade_key` once to unlock
+  it, then buy it); `price` an integer 1..100000; 1..500 items, in the order the shop lists them. `openCatalog()`
+  (`src/contract/shop.js`, pure) never throws: an invalid file is a **closed** shop, every shop route `INTERNAL` after
+  its auth check, the accolade answers' `unlocked_items` `[]`, and the rest of the brain unchanged. At boot it logs
+  `[shop] catalog: <n> items (...)` or `[shop] the catalog is not valid: <problems>; the shop is closed`, then checks
+  each `accolade_key` is a column of both accolade tables (`checkCatalogSources`): one that is not is named at error
+  level and its item stays locked. **To change the catalog:** edit the file, `npm test`, deploy. Change a price freely
+  (a client holding the old one gets `PRICE_CHANGED` and the new price); never reuse or rename an id (ownership is by id),
+  and only add an accolade item once its migration's columns are live.
+- **The tables** (`migrations/0013_rj601_shop.sql`): `user_item_unlocks` (an accolade item unlocked, and when; never
+  revoked), `user_items` (owned: the price paid and its `purchase:` ledger row, a foreign key, so nothing is owned
+  without the row that paid for it) and `user_loadout` (one item per slot, a foreign key to `user_items`, so nothing
+  unowned is equipped).
+- **`GET /v1/shop`** 🔒: `{items, slots, loadout, balance, earned_alltime}`, every catalog item in file order with its
+  `state` (`owned` > `available` > `locked`), one read-only transaction after the unlock reconcile.
+- **`POST /v1/shop/purchase`** 🔒 `{item_id, price}`: `price` is what the client showed. In one transaction under the
+  ledger's locks (`users` shared, then `user_stats` for update, as every writer of the totals): owned already answers
+  `status: owned` at any price and writes nothing (the retry of a lost answer); then `ITEM_LOCKED`
+  `{accolade_key}`, `PRICE_CHANGED` `{price}`, `INSUFFICIENT_PAYLOAD` `{balance, price}`; else one `payload_ledger` row
+  (`purchase:<id>`, minus the price), one `user_items` row and `currency_amount` lowered, `currency_earned_alltime` and
+  `_last_updated` as they were. ok: `{item, status: purchased|owned, balance, earned_alltime}`. `VALIDATION` with
+  `details.reason` `bad_request` (the body's shape) or `unknown_item` (404); 300 an hour per account
+  (`RATE_LIMITED`). Same-account purchases queue on the `user_stats` lock: five buys of one item at once are one
+  `purchased` and four `owned`. The transaction runs at `READ COMMITTED`, so its locking reads of absent rows take no
+  gap locks and two accounts never deadlock each other.
+- **`PUT /v1/me/loadout`** 🔒 `{slot, item_id}`, `""` clears: `{loadout}`; `VALIDATION` with `details.reason`
+  `unknown_slot`, `bad_request`, `unknown_item`, `wrong_slot` or `not_owned`; 600 an hour per account.
+- **`GET /v1/users/:id/loadout`** (public) and **`GET /internal/v1/users/:id/loadout`** (the lobby key): `{user_id,
+  loadout}`, every slot a key, the item id or `""`. A loadout is validated as it is read: an item the catalog no longer
+  holds, or holds in another category, reads `""`. The public read answers `VALIDATION` (404, `unknown_user`) for no
+  such account; the internal one answers every slot `""`, so a game server never fails a match over it.
+- **Unlock on first earn.** `reconcileUnlocks` writes a `user_item_unlocks` row for each accolade item whose key the
+  account has earned (a count of at least 1, or a first-earned time) and has none yet. It runs after both accolade routes
+  (`POST /v1/me/accolades/sync` and `/internal/v1/match/accolades`, whose answers gain `unlocked_items`: the ids newly
+  unlocked by this call, in catalog order, `[]` when none or when the reconcile failed), at the shop read, and before a
+  purchase of an accolade item. So an accolade recorded before the shop existed unlocks at the next read, and a later sync
+  lowering a count revokes nothing. **A private lobby's accolades are ignored** at `/internal/v1/match/accolades`: ok
+  with nothing written and `unlocked_items: []`, and a warn line.
+- **Deletion and the scrub.** `USER_TABLES` deletes `user_loadout`, `user_items` and `user_item_unlocks` before
+  `payload_ledger` (the account's delete and the guest cull; the foreign keys cascade anyway). The dev scrub keeps all
+  three.
+- **The log** (`stack_loop.sh` greps these): `[shop] user <id> bought <item> for <price>; balance <n>`, `[shop] user
+  <id>: <item> already owned; balance <n>`, `[shop] user <id>: purchase of <item> refused <CODE> (<k>=<v>, ...)`,
+  `[shop] user <id>: unlocked <item>, ... (<via>)`, `[shop] user <id> equipped <item> in <slot>`, `[shop] user <id>
+  cleared <slot>`; at error level `[shop] user <id>: ownership of <item> restored from its ledger row <ref>` (a hand edit
+  left the row without its item: ownership comes back, nothing is charged) and `[shop] user <id>: the unlock reconcile
+  (<via>) failed: <message>`.
+- **To see an account's:** `SELECT item_id, price_paid, acquired_at FROM user_items WHERE user_id = <id>`, `SELECT
+  item_id, unlocked_at FROM user_item_unlocks WHERE user_id = <id>`, `SELECT slot, item_id FROM user_loadout WHERE
+  user_id = <id>`; its spending is its `purchase` rows in `payload_ledger`.
+
+**Tests.** `test/shop_contract.test.js` (the catalog's rules, no database), `test/shop_http.test.js` (every route's
+checks in order, the limits, the codes' details, the closed shop, `unlocked_items` and the private-lobby guard; stand-in
+stores, no database) and `test/shop.db.test.js` with `RJ_TEST_DB`: 0013, the catalog's keys against the columns, each
+purchase branch and what it writes, the races held open (one item bought five and twenty times at once, two items with
+the balance for one, a purchase and a credit, a delete during a purchase and an equip), the unlocks by every path, the
+loadout, the read, and every balance against its ledger. `test/payload.db.test.js` holds the legacy sync's rule;
+`test/account_delete.db.test.js`, `test/guests.db.test.js` and `ops/db/test/scrub_snapshot.sh` hold the three tables.
 
 ## Matchmaking (RJ 466, spec M4)
 
@@ -550,8 +625,9 @@ A scrub, in one transaction, table by table:
   `sent` are on the sheet already, it warns of any still `pending`, and it refuses while any is `anon_pending` (the
   sheet names a deleted account until the forwarder rewrites that row).
 - **Kept as they are:** `user_stats`, `user_accolades`, `user_accolades_time_earned`, `user_player_card`,
-  `payload_ledger` (RJ 587) and `schema_migrations` hold numbers, times, an accolade key, the ledger's game-made entry ids
-  and sources, and the migrations' names, keyed by the `user_id` the `users` step has made anonymous. Emptying the
+  `payload_ledger` (RJ 587), `user_item_unlocks`, `user_items`, `user_loadout` (RJ 601) and `schema_migrations` hold
+  numbers, times, an accolade key, the ledger's game-made entry ids and sources, the shop's item ids and slots, and the
+  migrations' names, keyed by the `user_id` the `users` step has made anonymous. Emptying the
   ledger would leave dev's balances no longer its sum and let an account's carry pay twice.
 
 **Nothing new slips through.** The script names every table in its "Every table" block. Before it copies or changes
@@ -647,7 +723,8 @@ contract is Wobble Planet `docs/backend-accounts.md`, "Account deletion (RJ 473)
   ok: `{}`.
 - **One transaction** (`deleteUser(uid, {db})`, `src/storage/users.js`; it runs outside a request too) deletes the
   user's rows in `user_blocks` and `friendships` (RJ 496: either side of a pair, by each user column),
-  `payload_ledger` (RJ 587), `invites`, `user_credentials` (every device), `user_player_card`,
+  `user_loadout`, `user_items` and `user_item_unlocks` (RJ 601), `payload_ledger` (RJ 587), `invites`, `user_credentials`
+  (every device), `user_player_card`,
   `user_accolades_time_earned`, `user_accolades`, `user_stats` (the leaderboard entries with it) and `users`, and anonymises the account's feedback, which is kept
   (`anonymizeFeedbackForUser`; the sheet's Player cell follows). Then the social hub drops the account's in-app
   invites and wakes its friends' polls, and the match registry drops the uid's reserved seats and waiting tickets; a
@@ -655,9 +732,9 @@ contract is Wobble Planet `docs/backend-accounts.md`, "Account deletion (RJ 473)
 - **The log** gets one line, `[account] user <id> deleted`: never the name, the email or the password.
 - **Nothing brings it back.** A session is stateless and lives up to an hour after the delete:
   `/v1/me/sp-stats/sync`, `/v1/me/accolades/sync`, `/v1/me/payload/credit` and `PUT /v1/me/player-card` check the
-  account first and answer `AUTH_INVALID`, writing nothing, as `/v1/match/join` does. The internal API ignores a deleted
-  uid: `/match/results` lists it in `ignored_user_ids`; `/match/accolades` answers ok with `user_accolades: {}` and every
-  key in `ignored_keys`; `/payload/credit` answers ok with balance 0 and every entry rejected, `no such user`. Every credential restore is `AUTH_INVALID` (scope `account`), so the other devices sign out.
+  account first and answer `AUTH_INVALID`, writing nothing, as `/v1/match/join` does, and so do the shop's routes (RJ 601). The internal API ignores a deleted
+  uid: `/match/results` lists it in `ignored_user_ids`; `/match/accolades` answers ok with `user_accolades: {}`, every
+  key in `ignored_keys` and `unlocked_items: []`; `/payload/credit` answers ok with balance 0 and every entry rejected, `no such user`. Every credential restore is `AUTH_INVALID` (scope `account`), so the other devices sign out.
   `GET /v1/users/<id>/...` answers as for an id that never existed, and the leaderboards drop it. Feedback sent with
   the old session is stored as anonymous.
 - **To see that it happened:** `SELECT COUNT(*) FROM users WHERE user_id = <id>` is 0, and the account's feedback rows

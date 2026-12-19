@@ -27,6 +27,28 @@ async function loadAccoladeColumns() {
   return accoladeColumnsCache;
 }
 
+// RJ 601: the columns of user_accolades_time_earned (each accolade's first-earned time), cached as loadAccoladeColumns()
+// is. The shop unlocks an item only by a key that is a column of both tables (storage/shop.js).
+let accoladeTimeColumnsCache = null;
+let accoladeTimeColumnsCacheRefreshedAt = 0;
+
+async function loadAccoladeTimeColumns() {
+  const now = Date.now();
+  if (accoladeTimeColumnsCache && (now - accoladeTimeColumnsCacheRefreshedAt) < ACCOLADE_COLUMNS_CACHE_TTL_MS) {
+    return accoladeTimeColumnsCache;
+  }
+  const [rows] = await getDB().execute(
+    `SELECT COLUMN_NAME
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_accolades_time_earned'
+       AND COLUMN_NAME NOT IN ('user_id', '_last_updated')
+     ORDER BY ORDINAL_POSITION;`
+  );
+  accoladeTimeColumnsCache = new Set(rows.map(r => r.COLUMN_NAME));
+  accoladeTimeColumnsCacheRefreshedAt = now;
+  return accoladeTimeColumnsCache;
+}
+
 async function isValidAccoladeKey(key) {
   if (typeof key !== 'string' || key.length === 0 || key.length > 64) return false;
   const set = await loadAccoladeColumns();
@@ -123,6 +145,7 @@ async function requireUserStatsField(field) {
 
 module.exports = {
   loadAccoladeColumns,
+  loadAccoladeTimeColumns,
   isValidAccoladeKey,
   loadUserStatsColumns,
   getUserStatsColumns,

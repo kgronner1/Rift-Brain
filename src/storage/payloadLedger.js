@@ -13,7 +13,7 @@
 
 const crypto = require('crypto');
 const { getDB } = require('../db');
-const { loadAccoladeColumns, quoteColumn } = require('./columns');
+const { loadAccoladeColumns, quoteColumn, SP_SYNC_CURRENCY_COLUMNS } = require('./columns');
 const log = require('../log');
 const P = require('../contract/payload');
 
@@ -171,6 +171,27 @@ async function applyLegacySpSync(userId, { stats, keys, lastUpdated }, { db = ge
       await conn.rollback();
       return null;
     }
+    // RJ 601 (Wobble Planet specs/shop.md, 2.4): an account that has bought in the shop takes no currency from this
+    // sync -- a device holding a balance from before a purchase would otherwise give the spend back. Neither currency
+    // key is written (an all-time rise alone would be a half-rise no ledger row explains) and no legacy_sync row; the
+    // sp_ keys are written and the row restamped as ever. Read after lockTotals, which serializes it with purchases.
+    const [bought] = await conn.execute(
+      'SELECT 1 AS bought FROM payload_ledger WHERE user_id = ? AND ref LIKE ? LIMIT 1 LOCK IN SHARE MODE',
+      [userId, `${P.PURCHASE_REF_PREFIX}%`],
+    );
+    if (bought.length) {
+      const spKeys = keys.filter((k) => !SP_SYNC_CURRENCY_COLUMNS.includes(k));
+      const sets = spKeys.map((k) => `${quoteColumn(k)} = ?`);
+      await conn.execute(`UPDATE user_stats SET ${[...sets, '_last_updated = NOW()'].join(', ')} WHERE user_id = ?;`,
+        [...spKeys.map((k) => stats[k]), userId]);
+      await conn.commit();
+      // Gap-fill: <n> is the currency_amount sent (the all-time total when that alone was sent), <m> the brain's.
+      const amountSent = keys.includes('currency_amount');
+      const sent = Math.round(Number(stats[amountSent ? 'currency_amount' : 'currency_earned_alltime']));
+      const held = amountSent ? totals.amount : totals.earned;
+      log.info(`[payload] user ${userId}: a legacy single-player sync's currency was not taken: the account has bought in the shop (it sent ${sent}; the brain holds ${held})`);
+      return null;
+    }
     let amount = totals.amount;
     let earned = totals.earned;
     const fields = [];
@@ -206,4 +227,7 @@ module.exports = {
   applyPayloadEntries,
   applyLegacySpSync,
   noSuchUserAnswer,
+  // RJ 601: the shop's purchase (storage/shop.js) takes the same locks and writes its row the same way.
+  lockTotals,
+  insertLedgerRow: insertRow,
 };

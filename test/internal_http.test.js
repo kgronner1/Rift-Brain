@@ -18,6 +18,8 @@ function fakeStore() {
     async userExists(id) { return !deleted.has(id); },
     async postMatchPlayerStatsUpdate(body) { calls.push(['results', body]); return body.map((p) => ({ user_id: p.user_id, numJumps: 1 })); },
     async playerAccoladesSync(body) { calls.push(['accolades', body]); return { user_accolades: { user_id: body.user_id }, ignored_keys: [] }; },
+    // RJ 601: the shop's unlock reconcile after the accolade sync (test/shop_http.test.js covers its answers).
+    async reconcileUnlocks(uid, opts) { calls.push(['reconcile', uid, opts.via]); return []; },
     async getUserAccolades(uid) { return { Rookie: { earnRate: 50, earned: uid } }; },
     async getPlayerCard(uid) { return uid === 404 ? null : { user_id: uid, equipped_accolade_key: 'Rookie' }; },
   };
@@ -106,7 +108,7 @@ test('player-joined and player-left; results and accolades only for seated playe
   const acc = await s.call('POST', '/match/accolades', { ...lobbyOpts, body: { user_id: b.uid, accolades: { Rookie: 1 } } });
   assert.equal(acc.status, 403);
   const accOk = await s.call('POST', '/match/accolades', { ...lobbyOpts, body: { user_id: a.uid, accolades: { Rookie: 1 } } });
-  assert.deepEqual(accOk.body.data, { user_accolades: { user_id: a.uid }, ignored_keys: [] });
+  assert.deepEqual(accOk.body.data, { user_accolades: { user_id: a.uid }, ignored_keys: [], unlocked_items: [] });
 
   // Leaving frees the seat, and the player's results from this lobby still count (they played in it).
   assert.equal((await s.call('POST', '/lobby/player-left', { ...lobbyOpts, body: { user_id: a.uid, seat: seatOf(a.uid) } })).status, 200);
@@ -140,7 +142,7 @@ test('RJ 473: a seated player whose account was deleted mid-match is ignored by 
 
   const acc = await s.call('POST', '/match/accolades', { lobby: lobby.id, body: { user_id: b.uid, accolades: { _last_updated: 5, Rookie: 1, Ghost: 2 } } });
   assert.equal(acc.status, 200);
-  assert.deepEqual(acc.body.data, { user_accolades: {}, ignored_keys: ['Rookie', 'Ghost'] });
+  assert.deepEqual(acc.body.data, { user_accolades: {}, ignored_keys: ['Rookie', 'Ghost'], unlocked_items: [] });
   assert.equal(s.store.calls.length, 1, 'no accolade sync for the deleted player');
 
   s.store.deleted.add(a.uid);

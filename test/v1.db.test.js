@@ -251,7 +251,8 @@ test('the accolade sync writes known accolades, stamps first earns, and ignores 
     body: { accolades: { _last_updated: future, Ghost: 2, 'Ghost = 0, Beaming': 5, OtherDbOnly: 1, Beaming: -3, Nope: 1 } },
   });
   assert.equal(code(r), 'ok');
-  assert.deepEqual(Object.keys(r.body.data).sort(), ['ignored_keys', 'user_accolades']);
+  assert.deepEqual(Object.keys(r.body.data).sort(), ['ignored_keys', 'unlocked_items', 'user_accolades']);
+  assert.deepEqual(r.body.data.unlocked_items, ['decor_ghost_veil'], 'RJ 601: Ghost\'s first earn unlocks its shop item (test/shop.db.test.js)');
   assert.deepEqual(r.body.data.ignored_keys.sort(), ['Beaming', 'Ghost = 0, Beaming', 'Nope', 'OtherDbOnly']);
   assert.equal(r.body.data.user_accolades.Ghost.earned, 2);
   assert.ok(Number.isInteger(r.body.data.user_accolades.Ghost.timeFirstEarned));

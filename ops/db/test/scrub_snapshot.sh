@@ -55,7 +55,7 @@ db_sum() {
                   FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='$1'")"
   sql -e "CHECKSUM TABLE $list" | sed "s/^$1\.//"
 }
-KEPT="user_stats user_accolades user_accolades_time_earned user_player_card payload_ledger schema_migrations"
+KEPT="user_stats user_accolades user_accolades_time_earned user_player_card payload_ledger user_item_unlocks user_items user_loadout schema_migrations"
 kept_sum() {
   local list="" t
   for t in $KEPT; do list="$list${list:+, }\`$1\`.\`$t\`"; done
@@ -91,12 +91,16 @@ INSERT INTO users (username, is_guest) VALUES ('Pilot-4321', 1);
 INSERT INTO user_credentials (user_id, token_hash, platform, install_id) VALUES
   (1, REPEAT('a', 64), 'android', 'zqcred-install-ann'),
   (4, REPEAT('b', 64), 'ios', 'zqcred-install-guest');
-INSERT INTO user_stats (user_id, currency_amount, num_jumps_alltime) VALUES (1, 120, 900), (2, 5, 40), (3, 0, 0), (4, 7, 70);
+INSERT INTO user_stats (user_id, currency_amount, num_jumps_alltime) VALUES (1, 20, 900), (2, 5, 40), (3, 0, 0), (4, 7, 70);
 INSERT INTO user_accolades (user_id, Beaming, Jumpy) VALUES (1, 3, 1), (4, 1, 0);
 INSERT INTO user_accolades_time_earned (user_id, Beaming) VALUES (1, '2026-10-01 12:00:00');
 INSERT INTO user_player_card (user_id, equipped_accolade_key) VALUES (1, 'Beaming');
 INSERT INTO payload_ledger (user_id, ref, source, amount, balance_after) VALUES
-  (1, 'carry', 'carry', 80, 80), (1, 'run:Kx3_9fQ-a1b2', 'sp_run', 40, 120), (4, 'accolade:Beaming', 'accolade', 7, 7);
+  (1, 'carry', 'carry', 80, 80), (1, 'run:Kx3_9fQ-a1b2', 'sp_run', 40, 120), (4, 'accolade:Beaming', 'accolade', 7, 7),
+  (1, 'purchase:frame_brass', 'purchase', -100, 20);
+INSERT INTO user_item_unlocks (user_id, item_id, accolade_key) VALUES (1, 'decor_ghost_veil', 'Ghost'), (4, 'frame_arena', 'StepInTheArena');
+INSERT INTO user_items (user_id, item_id, price_paid, ledger_ref) VALUES (1, 'frame_brass', 100, 'purchase:frame_brass');
+INSERT INTO user_loadout (user_id, slot, item_id) VALUES (1, 'card_frame', 'frame_brass');
 INSERT INTO invites (id, user_id, created_at, expires_at) VALUES
   ('zqinvite23', 1, '2026-10-19 10:00:00.000', '2099-01-01 00:00:00.000'),
   ('zqguest234', 4, '2026-10-19 10:00:00.000', '2026-10-20 10:00:00.000');
@@ -203,7 +207,9 @@ grep -q 'anon_pending\|WARNING' "$WORK/snap.log" && { cat "$WORK/snap.log"; fail
 [ "$(sql -e "SELECT COUNT(*) FROM rj_scrub_snap.users WHERE username = CONCAT('user', user_id) AND email = CONCAT('user', user_id, '@example.invalid')")" = 4 ] \
   || fail "the copy's users: $(sql -e 'SELECT user_id, username, email FROM rj_scrub_snap.users')"
 [ "$(kept_sum rj_scrub_snap)" = "$(kept_sum rift_brain_dev)" ] || fail "the copy's kept tables differ from dev's"
-[ "$(sql -e 'SELECT COUNT(*) FROM rj_scrub_snap.payload_ledger')" = 3 ] || fail "the copy's payload_ledger lost rows"
+[ "$(sql -e 'SELECT COUNT(*) FROM rj_scrub_snap.payload_ledger')" = 4 ] || fail "the copy's payload_ledger lost rows"
+[ "$(sql -e 'SELECT COUNT(*) FROM rj_scrub_snap.user_item_unlocks')" = 2 ] || fail "the copy's user_item_unlocks lost rows"
+[ "$(sql -e 'SELECT COUNT(*) FROM rj_scrub_snap.user_loadout')" = 1 ] || fail "the copy's user_loadout lost rows"
 [ "$(db_sum rift_brain_dev)" = "$DEV_SUM" ] || fail "copying changed rift_brain_dev"
 pass "dev -> a new database: no player detail in any column, feedback, credentials, invites, friendships and blocks empty, kept tables as dev's; dev untouched"
 
@@ -226,14 +232,14 @@ grep -q 'PLAN: rewrite email, username and password of 4 users; delete 2 credent
   || { cat "$WORK/plan.log"; fail "the PLAN line"; }
 grep -q "kept as they are (no personal data): ${KEPT// /, }" "$WORK/plan.log" || { cat "$WORK/plan.log"; fail "the kept tables line"; }
 [ "$(db_sum rift_brain_dev)" = "$DEV_SUM" ] || fail "the PLAN changed rift_brain_dev"
-pass "in-place PLAN: names 4 users, 2 credentials, 3 feedback entries, 2 invites, 2 friendships, 2 mutes and blocks and the 6 kept tables, warns of the 1 unsent, changes nothing"
+pass "in-place PLAN: names 4 users, 2 credentials, 3 feedback entries, 2 invites, 2 friendships, 2 mutes and blocks and the 9 kept tables, warns of the 1 unsent, changes nothing"
 
 scrub dev rift_brain_dev --apply >"$WORK/apply.log" 2>&1 || { cat "$WORK/apply.log"; fail "in-place --apply"; }
 [ -z "$(leaks rift_brain_dev)" ] || fail "dev still holds player details in: $(leaks rift_brain_dev | tr '\n' ' ')"
 [ "$(sql -e 'SELECT (SELECT COUNT(*) FROM rift_brain_dev.feedback) + (SELECT COUNT(*) FROM rift_brain_dev.user_credentials) + (SELECT COUNT(*) FROM rift_brain_dev.invites) + (SELECT COUNT(*) FROM rift_brain_dev.friendships) + (SELECT COUNT(*) FROM rift_brain_dev.user_blocks)')" = 0 ] \
   || fail "dev's feedback, user_credentials, invites, friendships or user_blocks is not empty"
 [ "$(kept_sum rift_brain_dev)" = "$KEPT_BEFORE" ] || fail "the scrub changed a kept table"
-pass "in place: no player detail in any column of any table; feedback, credentials, invites, friendships and blocks empty; the 6 kept tables unchanged"
+pass "in place: no player detail in any column of any table; feedback, credentials, invites, friendships and blocks empty; the 9 kept tables unchanged"
 
 SCRUBBED_SUM="$(db_sum rift_brain_dev)"
 scrub dev rift_brain_dev --apply >"$WORK/again.log" 2>&1 || { cat "$WORK/again.log"; fail "re-run"; }
