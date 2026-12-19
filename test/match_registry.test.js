@@ -7,7 +7,7 @@ const { verify } = require('../src/auth/tokens');
 const {
   JOIN_KEY, FP_A, FP_B, ENV, manifestEntry, fakeHost, makeRegistry, player, beat,
 } = require('./match_fixture');
-const { HEARTBEAT_TIMEOUT_MS, EMPTY_LOBBY_MS, SEAT_RESERVATION_MS, BOOT_GRACE_MS } = require('../src/match/registry');
+const { HEARTBEAT_TIMEOUT_MS, EMPTY_LOBBY_MS, SEAT_RESERVATION_MS, BOOT_GRACE_MS, SEAT_LIST_GRACE_MS } = require('../src/match/registry');
 
 function joinToken(data, nowMs) {
   const r = verify(data.join_token, { keyHex: JOIN_KEY, typ: 'j', env: 'dev', nowSec: Math.floor(nowMs / 1000) });
@@ -115,7 +115,7 @@ test('create_private boots a lobby, answers queued with a short poll, then hands
 });
 
 test('join_private: ok, LOBBY_NOT_FOUND, LOBBY_FULL, LOBBY_WRONG_VERSION, and queued while the match runs', async () => {
-  const { reg, clock } = makeRegistry({ entries: [manifestEntry(17, FP_A), manifestEntry(17, FP_B)] });
+  const { reg, clock, advance } = makeRegistry({ entries: [manifestEntry(17, FP_A), manifestEntry(17, FP_B)] });
   const creator = player({ mode: 'create_private' });
   const c = await reg.join(creator);
   const lobby = onlyLobby(reg);
@@ -140,6 +140,7 @@ test('join_private: ok, LOBBY_NOT_FOUND, LOBBY_FULL, LOBBY_WRONG_VERSION, and qu
   const late = player({ mode: 'join_private', code });
   const q = await reg.join(late);
   assert.equal(q.result, 'queued');
+  advance(SEAT_LIST_GRACE_MS);
   await reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { players: seated.slice(1) }));
   assert.equal(reg.poll(q.queued.ticket, late.install).result, 'ok');
 });

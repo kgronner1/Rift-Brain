@@ -11,7 +11,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { verify } = require('../src/auth/tokens');
 const {
-  ADMITTED_HOLD_MS, SEAT_RESERVATION_MS, FOLLOW_WINDOW_MS, PARTIES_OFF, NOT_IN_PARTY, PARTY_LEADER, NOT_LEADER,
+  ADMITTED_HOLD_MS, SEAT_RESERVATION_MS, SEAT_LIST_GRACE_MS, FOLLOW_WINDOW_MS, PARTIES_OFF, NOT_IN_PARTY, PARTY_LEADER, NOT_LEADER,
   NOT_A_MEMBER, PARTY_NO_ROOM, DEFAULT_AWAY_KICK_SEC,
 } = require('../src/match/registry');
 const { ONLINE_MS, MAX_MEMBERS, EXIT_MS } = require('../src/match/parties');
@@ -466,8 +466,9 @@ test('kept seats: a member\'s seat that goes (player-left, or a heartbeat no lon
   assert.equal(r.result, 'ok');
   assert.equal(tokenOf(r.data, m.clock.t).seat, keptSeat, 'join_party takes it back');
 
-  // m2's seat goes by the heartbeat alone (the game server missed player-left).
+  // m2's seat goes by the heartbeat alone (the game server missed player-left), once not seen for SEAT_LIST_GRACE_MS.
   const players = [...lobby.seats].filter(([, s]) => s.status === 'seated' && s.uid !== m2.uid).map(([seat, s]) => ({ user_id: s.uid, seat }));
+  m.advance(SEAT_LIST_GRACE_MS);
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { players, bots: 1 }));
   assert.ok(heldOf(lobby, m2.uid), 'kept');
 
@@ -475,6 +476,44 @@ test('kept seats: a member\'s seat that goes (player-left, or a heartbeat no lon
   const other = await hosted(m);
   await leaves(m, other.lobby, other.host);
   assert.equal(other.lobby.seats.size, 0);
+});
+
+test('a heartbeat the game server built before a member\'s player-joined, arriving after it, neither drops nor keeps the seat they just took; one that leaves a seat out SEAT_LIST_GRACE_MS after it was last seen does', async () => {
+  const m = makeRegistry();
+  const [lead, mem] = [player(), player()];
+  await makeParty(m, lead, mem);
+  const lobby = await takesSeat(m, lead, { bots: 1 });
+  assert.ok(heldOf(lobby, mem.uid), 'the member is called');
+  // The game server sends its requests side by side: the heartbeat of the leader's join (the leader alone) can reach
+  // the brain after the member's player-joined (seen in stack_loop's party (j), 2026-12-19).
+  const stale = beat(lobby, 'PREGAME', { bots: 1 });
+  await takesHeld(m, mem);
+  const [seat] = seatOf(lobby, mem.uid);
+  await m.reg.heartbeat(lobby.id, stale);
+  assert.equal(seatOf(lobby, mem.uid)?.[0], seat, 'their seat stands');
+  assert.equal(heldOf(lobby, mem.uid), null, 'not kept in its place');
+  assert.doesNotMatch(m.logger.lines.join('\n'), new RegExp(`${mem.uid}'s seat in lobby ${lobby.id} kept`));
+  const v = view(m, mem.uid);
+  assert.deepEqual([v.call, v.members.map((x) => x.with_leader)], [undefined, [true, true]], 'with the leader, no call');
+  await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { bots: 1 }));
+  assert.doesNotMatch(m.logger.lines.join('\n'), /which is not theirs/, 'the next heartbeat\'s report of them is theirs');
+
+  // A heartbeat seat list stays the word on a seat gone with no player-left, once the seat has not been seen for
+  // SEAT_LIST_GRACE_MS: a member's is kept, a stranger's freed, as before.
+  m.advance(SEAT_LIST_GRACE_MS - 1);
+  await m.reg.heartbeat(lobby.id, stale);
+  assert.equal(seatOf(lobby, mem.uid)?.[0], seat, 'seen within the grace: stands');
+  m.advance(1);
+  await m.reg.heartbeat(lobby.id, stale);
+  assert.equal(seatOf(lobby, mem.uid), null);
+  assert.ok(heldOf(lobby, mem.uid), 'past the grace: kept');
+  const other = await hosted(m);
+  const [hostSeat] = seatOf(other.lobby, other.host.uid);
+  await m.reg.heartbeat(other.lobby.id, beat(other.lobby, 'PREGAME', { players: [] }));
+  assert.equal(seatOf(other.lobby, other.host.uid)?.[0], hostSeat, 'a stranger\'s, seen within the grace: stands');
+  m.advance(SEAT_LIST_GRACE_MS);
+  await m.reg.heartbeat(other.lobby.id, beat(other.lobby, 'PREGAME', { players: [] }));
+  assert.equal(other.lobby.seats.size, 0, 'past it: freed');
 });
 
 test('the leader\'s kept seat keeps the party in that lobby; the leader takes it back with join_party (not refused PARTY_AWAY); without one, join_party is VALIDATION', async () => {
