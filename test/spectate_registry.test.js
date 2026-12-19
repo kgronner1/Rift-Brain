@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { verify } = require('../src/auth/tokens');
 const { JOIN_KEY, FP_A, ENV, makeRegistry, player, beat } = require('./match_fixture');
-const { BOOT_GRACE_MS, SEAT_RESERVATION_MS } = require('../src/match/registry');
+const { BOOT_GRACE_MS, SEAT_RESERVATION_MS, SEAT_LIST_GRACE_MS } = require('../src/match/registry');
 
 const RUNNING = ['INGAME', 'POSTGAME'];
 const MANY_PORTS = Object.freeze({ ...ENV, GAME_PORTS: Object.freeze([8100, 8101, 8102, 8103, 8104, 8105, 8106, 8107, 8108]) });
@@ -236,10 +236,12 @@ test('a spectator holds its seat as a player does: reserved by its token, seated
   const ry = await m.reg.join(y);
   assert.equal(ry.result, 'queued');
   assert.equal(m.reg.leave(ry.queued.ticket, y.install).result, 'ok');
-  // The next PREGAME changes nothing for the brain; a heartbeat that no longer lists it frees the seat.
+  // The next PREGAME changes nothing for the brain; a heartbeat that no longer lists it, once it has not been seen for
+  // SEAT_LIST_GRACE_MS, frees the seat.
   await report(m, lobby, 'PREGAME', { admits: true, bots: 2 });
   assert.equal(lobby.seats.get(tok.seat).status, 'seated');
   const creatorSeat = everyone(lobby).filter((s) => s.user_id === creator.uid);
+  m.advance(SEAT_LIST_GRACE_MS);
   await m.reg.heartbeat(lobby.id, beat(lobby, 'PREGAME', { players: creatorSeat, bots: 2, admits: true }));
   assert.equal(lobby.seats.has(tok.seat), false);
 

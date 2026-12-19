@@ -139,6 +139,12 @@ const EMPTY_LOBBY_MS = 120 * 1000;
 const SEAT_RESERVATION_MS = JOIN_TTL_SEC * 1000;
 // An admitted ticket holds its seat this long for the poll that collects the token.
 const ADMITTED_HOLD_MS = 15 * 1000;
+// A seated seat a heartbeat leaves out goes only once the brain has not seen it (its player-joined, or a heartbeat
+// listing it) for this long. A game server sends its requests side by side, so a heartbeat built before a player-joined
+// can arrive after it (gap-fill, 2026-12-19: it took a party member's new seat, and the game server's every report of
+// it after was "not theirs"). Past the game server's 5 s request timeout; a seat that really went without player-left
+// still goes at the next heartbeat after it.
+const SEAT_LIST_GRACE_MS = 10 * 1000;
 // A follow ticket waits this long for its inviter to take a seat (createMatchRegistry's followWindowMs overrides it).
 const FOLLOW_WINDOW_MS = 600 * 1000;
 // What a player waiting on an invite reads when their lobby wait cannot go on.
@@ -363,6 +369,7 @@ function createMatchRegistry({
   function takeSeat(s) {
     if (s.status !== 'seated') s.takenAt = ++seatsTaken;
     s.status = 'seated';
+    s.seenAt = now();
   }
 
   function reserve(lobby, { uid, uname }, holdMs) {
@@ -1561,11 +1568,13 @@ function createMatchRegistry({
     lobby.joinPolicy = policy;
   }
 
-  // RJ 604: a party member's seat that goes from the party's lobby is kept (keepDropped), as at player-left.
+  // A seated seat the heartbeat leaves out goes, once not seen for SEAT_LIST_GRACE_MS. RJ 604: a party member's seat
+  // that goes from the party's lobby is kept (keepDropped), as at player-left.
   function reconcileSeats(lobby, players) {
     const listed = new Map(players.map((x) => [x.seat, x.user_id]));
     for (const [seat, s] of [...lobby.seats]) {
-      if (s.status === 'seated' && !listed.has(seat) && !keepDropped(lobby, seat, s)) lobby.seats.delete(seat);
+      if (s.status !== 'seated' || listed.has(seat) || now() - (s.seenAt ?? -Infinity) < SEAT_LIST_GRACE_MS) continue;
+      if (!keepDropped(lobby, seat, s)) lobby.seats.delete(seat);
     }
     for (const [seat, uid] of listed) {
       const s = lobby.seats.get(seat);
@@ -1573,7 +1582,7 @@ function createMatchRegistry({
         takeSeat(s);
         lobby.everSeated.add(uid);
       } else if (!s && lobby.adopted) {
-        lobby.seats.set(seat, { uid, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken });
+        lobby.seats.set(seat, { uid, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken, seenAt: now() });
         lobby.everSeated.add(uid);
       } else {
         logger.warn(`[match] lobby ${lobby.id} reports user ${uid} in seat ${seat}, which is not theirs; ignored`);
@@ -1643,7 +1652,7 @@ function createMatchRegistry({
       takeSeat(s);
       s.expiresAt = Infinity;
     } else if (!s && lobby.adopted) {
-      lobby.seats.set(b.seat, { uid: b.user_id, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken });
+      lobby.seats.set(b.seat, { uid: b.user_id, uname: '', status: 'seated', expiresAt: Infinity, takenAt: ++seatsTaken, seenAt: now() });
     } else {
       logger.warn(`[match] lobby ${lobbyId}: user ${b.user_id} joined seat ${b.seat}, which is not theirs`);
       return err('VALIDATION', { message: "That seat isn't this player's.", status: 409 });
@@ -1847,7 +1856,7 @@ function createMatchRegistry({
 
 module.exports = {
   createMatchRegistry, brainUrlFor, MAX_PLAYERS, BOOT_GRACE_MS, HEARTBEAT_TIMEOUT_MS, EMPTY_LOBBY_MS, SEAT_RESERVATION_MS,
-  ADMITTED_HOLD_MS, TICKET_TTL_MS, POLL_MS, BOOT_POLL_MS, LOBBY_ID_RE, CODE_RE, CRASH_LOOP_LIMIT, CRASH_COOLDOWN_MS,
+  ADMITTED_HOLD_MS, SEAT_LIST_GRACE_MS, TICKET_TTL_MS, POLL_MS, BOOT_POLL_MS, LOBBY_ID_RE, CODE_RE, CRASH_LOOP_LIMIT, CRASH_COOLDOWN_MS,
   FOLLOW_WINDOW_MS, JOIN_POLICIES, PARTIES_OFF, NOT_IN_PARTY, PARTY_LEADER, NOT_LEADER, NOT_A_MEMBER, PARTY_NO_ROOM,
   DEFAULT_AWAY_KICK_SEC,
 };
