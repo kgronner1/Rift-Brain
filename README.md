@@ -287,8 +287,11 @@ backfill) plus the account's rows. The contract is Wobble Planet's RJ 587 spec, 
   | `purchase` | `purchase:<item id>` | minus the item's price (the brain's own: "The shop (RJ 601)") | nobody |
 
   A ref is at most 64 characters. `carry` brings an install's balance to an account that was not tracking it (a new account,
-  or a signed-in install's first contact after updating). It credits `max(0, amount - the balance at its place in the
-  batch)`, once per account, ever; a carry of 0 is applied and its row written all the same. The client leads its batch with
+  or a signed-in install's first contact after updating). It credits `max(0, amount - (the balance at its place in the
+  batch + spent))`, once per account, ever, where `spent` is what the account has spent in the shop (its `purchase:`
+  rows' total negated, RJ 601; 0 for an account that never bought, so its carry is RJ 587's): a carry landing after a
+  purchase -- an old install of an account that never carried, updating later -- would otherwise give the spend back.
+  A carry of 0 is applied and its row written all the same. The client leads its batch with
   it and sends its shown balance less its pending entries.
 - **`POST /internal/v1/payload/credit`** `{user_id, entries}`, on the internal listener: a game server credits a seated
   player's paid multiplayer firsts. `VALIDATION` for a bad `user_id` or entries; `VALIDATION` (403) for a player with no seat
@@ -368,7 +371,8 @@ Kyler co-owns it. The brain holds what an account owns and has equipped; the cli
 - **`GET /v1/users/:id/loadout`** (public) and **`GET /internal/v1/users/:id/loadout`** (the lobby key): `{user_id,
   loadout}`, every slot a key, the item id or `""`. A loadout is validated as it is read: an item the catalog no longer
   holds, or holds in another category, reads `""`. The public read answers `VALIDATION` (404, `unknown_user`) for no
-  such account; the internal one answers every slot `""`, so a game server never fails a match over it.
+  such account; the internal one answers every slot `""` for one, so a game server never fails a match over a missing
+  player. While the catalog is closed both answer `INTERNAL`, as every shop route.
 - **Unlock on first earn.** `reconcileUnlocks` writes a `user_item_unlocks` row for each accolade item whose key the
   account has earned (a count of at least 1, or a first-earned time) and has none yet. It runs after both accolade routes
   (`POST /v1/me/accolades/sync` and `/internal/v1/match/accolades`, whose answers gain `unlocked_items`: the ids newly
@@ -395,8 +399,9 @@ stores, no database) and `test/shop.db.test.js` with `RJ_TEST_DB`: 0013, the cat
 purchase branch and what it writes, the races held open (one item bought five and twenty times at once, two items with
 the balance for one, a purchase and a credit, a delete during a purchase and an equip), the unlocks by every path, the
 loadout, the read, and every balance against its ledger. `test/payload.db.test.js` holds the legacy sync's rule;
-`test/account_delete.db.test.js`, `test/guests.db.test.js` and `ops/db/test/scrub_snapshot.sh` hold the three tables.
-End to end, Wobble Planet's `Tools/harness/stack_loop.sh` with `SHOP_ONLY=1` and `BRAIN_DIR=` at this checkout runs a
+`test/account_delete.db.test.js`, `test/guests.db.test.js` and `ops/db/test/scrub_snapshot.sh` hold the three tables;
+`test/shop.db.test.js` also holds a carry landing after purchases (nothing given back, in a batch measured at its
+place, an account that never bought unchanged). End to end, Wobble Planet's `Tools/harness/stack_loop.sh` with `SHOP_ONLY=1` and `BRAIN_DIR=` at this checkout runs a
 real client (`--autoshop`) and real game servers against this brain and a MariaDB: every route and refusal, the
 unlocks by every path, the client's flush before a purchase, a lost answer, the legacy guard, deletion and the cull
 (its docs/harness-stack-loop.md, "The shop").
@@ -736,7 +741,9 @@ contract is Wobble Planet `docs/backend-accounts.md`, "Account deletion (RJ 473)
 - **The log** gets one line, `[account] user <id> deleted`: never the name, the email or the password.
 - **Nothing brings it back.** A session is stateless and lives up to an hour after the delete:
   `/v1/me/sp-stats/sync`, `/v1/me/accolades/sync`, `/v1/me/payload/credit` and `PUT /v1/me/player-card` check the
-  account first and answer `AUTH_INVALID`, writing nothing, as `/v1/match/join` does, and so do the shop's routes (RJ 601). The internal API ignores a deleted
+  account first and answer `AUTH_INVALID`, writing nothing, as `/v1/match/join` does, and so do the shop's signed-in
+  routes (RJ 601: `GET /v1/shop`, `POST /v1/shop/purchase` past its body checks, `PUT /v1/me/loadout`); its public
+  `GET /v1/users/<id>/loadout` answers `VALIDATION` (404, `unknown_user`), as below. The internal API ignores a deleted
   uid: `/match/results` lists it in `ignored_user_ids`; `/match/accolades` answers ok with `user_accolades: {}`, every
   key in `ignored_keys` and `unlocked_items: []`; `/payload/credit` answers ok with balance 0 and every entry rejected, `no such user`. Every credential restore is `AUTH_INVALID` (scope `account`), so the other devices sign out.
   `GET /v1/users/<id>/...` answers as for an id that never existed, and the leaderboards drop it. Feedback sent with

@@ -5,7 +5,8 @@
 // moment that matters (one item bought five times at once, two items with the balance for one, a purchase and a credit,
 // a delete landing during a purchase and an equip); the unlock on first earn by both accolade routes and the shop read,
 // never revoked; the loadout, its refusals and its read-time validation; the read's states and fields; the boot check
-// of the catalog's keys; and every balance its opening balance plus its ledger. Runs only with RJ_TEST_DB set (see
+// of the catalog's keys; a carry after purchases measured against the balance plus the spending; and every balance its
+// opening balance plus its ledger. Runs only with RJ_TEST_DB set (see
 // migrate.db.test.js); this file uses its own database, <name>_shop.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -347,7 +348,7 @@ test('checkCatalogSources: an item whose key is no column is named at error leve
 // --- purchases ---------------------------------------------------------------------------------------------------
 
 test('setup: pilots', { skip }, async () => {
-  for (const name of ['Ann', 'Bo', 'Cy', 'Di', 'Es', 'Fe', 'Gi', 'Hy', 'Io', 'Jo', 'Ka', 'Lu', 'Mi', 'No', 'Ot', 'Pi']) {
+  for (const name of ['Ann', 'Bo', 'Cy', 'Di', 'Es', 'Fe', 'Gi', 'Hy', 'Io', 'Jo', 'Ka', 'Lu', 'Mi', 'No', 'Ot', 'Pi', 'Qu', 'Ra']) {
     ctx[name.toLowerCase()] = await signUp(`Shop_${name}`);
   }
   assert.deepEqual(ctx.opening.get(ctx.ann.id), { amount: 0, earned: 0 }, 'a new account opens at 0');
@@ -809,6 +810,39 @@ test('a credit entry naming purchase is rejected; a purchase: ref under another 
     { ref: 'purchase:frame_brass', status: 'rejected', reason: 'bad ref' },
   ]);
   assert.deepEqual(await snapshot(bo.id), before);
+});
+
+test('a carry after a purchase is measured against the balance plus the spending: it never gives a spend back', { skip }, async () => {
+  // An account whose installs never carried (password logins on ledger builds) buys; an old install of it updates later
+  // and carries what it showed. The carry is what the account would hold had it never bought, less what it holds.
+  const { qu, ra } = ctx;
+  await fund(qu, 500);
+  assert.equal(code(await buy(qu, 'frame_brass', 200)), 'ok');
+  const n = ctx.lines.length;
+  const none = await credit(qu, [{ ref: 'carry', source: 'carry', amount: 400 }]);
+  assert.deepEqual([none.entries, none.balance, none.earned_alltime],
+    [[{ ref: 'carry', status: 'applied', credited: 0 }], 300, 500], 'a carry below what was earned gives nothing back');
+  assert.deepEqual((await ledger(qu.id)).at(-1), { ref: 'carry', source: 'carry', amount: 0, balance_after: 300 });
+  assert.ok(linesSince(n).includes(`[payload] user ${qu.id} (client): 1 applied, 0 duplicate, 0 rejected, 0 deferred; balance 300`));
+  const twice = await credit(qu, [{ ref: 'carry', source: 'carry', amount: 9000 }]);
+  assert.deepEqual([twice.entries, twice.balance], [[{ ref: 'carry', status: 'duplicate' }], 300], 'once per account, ever');
+
+  await fund(ra, 500);
+  assert.equal(code(await buy(ra, 'frame_brass', 200)), 'ok');
+  assert.equal(code(await buy(ra, 'decor_pennant', 300)), 'ok');
+  // In a batch, measured at its place: the run first (+50), then the carry against 50 + 500 spent.
+  const some = await credit(ra, [run('ra-late-run', 50), { ref: 'carry', source: 'carry', amount: 700 }]);
+  assert.deepEqual([some.entries, some.balance, some.earned_alltime], [[
+    { ref: 'run:ra-late-run', status: 'applied', credited: 50 },
+    { ref: 'carry', status: 'applied', credited: 150 },
+  ], 200, 700], 'only what the install held beyond what the account earned');
+  assert.deepEqual((await ledger(ra.id)).at(-1), { ref: 'carry', source: 'carry', amount: 150, balance_after: 200 });
+
+  // An account that never bought: the carry is RJ 587's, max(0, amount - balance).
+  const plain = await signUp('Shop_Carry');
+  await fund(plain, 100);
+  const first = await credit(plain, [{ ref: 'carry', source: 'carry', amount: 250 }]);
+  assert.deepEqual([first.entries, first.balance], [[{ ref: 'carry', status: 'applied', credited: 150 }], 250]);
 });
 
 test('every balance is its opening balance plus its ledger; all-time the opening plus the positive rows', { skip }, async () => {
