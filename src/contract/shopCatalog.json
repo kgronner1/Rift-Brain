@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "items": [
+    {"id": "decor_pennant", "category": "ship_decor", "source": "shop", "price": 300},
+    {"id": "decor_ghost_veil", "category": "ship_decor", "source": "accolade", "accolade_key": "Ghost", "price": 600},
+    {"id": "vfx_ion_trail", "category": "ship_vfx", "source": "shop", "price": 400},
+    {"id": "vfx_rift_wake", "category": "ship_vfx", "source": "accolade", "accolade_key": "RiftJumper", "price": 900},
+    {"id": "sfx_retro_jump", "category": "ship_sfx", "source": "shop", "price": 250},
+    {"id": "sfx_bait_chime", "category": "ship_sfx", "source": "accolade", "accolade_key": "BaitandSwitch", "price": 500},
+    {"id": "frame_brass", "category": "card_frame", "source": "shop", "price": 200},
+    {"id": "frame_arena", "category": "card_frame", "source": "accolade", "accolade_key": "StepInTheArena", "price": 300},
+    {"id": "star_blue_giant", "category": "menu_star", "source": "shop", "price": 500},
+    {"id": "star_eureka", "category": "menu_star", "source": "accolade", "accolade_key": "Eureka", "price": 700},
+    {"id": "background_nebula", "category": "menu_background", "source": "shop", "price": 500},
+    {"id": "background_atlas", "category": "menu_background", "source": "accolade", "accolade_key": "Globetrotter", "price": 700},
+    {"id": "planets_ringed", "category": "menu_planets", "source": "shop", "price": 400},
+    {"id": "planets_first_steps", "category": "menu_planets", "source": "accolade", "accolade_key": "OneSmallStep", "price": 350},
+    {"id": "dressing_satellites", "category": "menu_dressing", "source": "shop", "price": 300},
+    {"id": "dressing_lanterns", "category": "menu_dressing", "source": "shop", "price": 350}
+  ]
+}
