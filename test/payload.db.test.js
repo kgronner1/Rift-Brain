@@ -579,6 +579,27 @@ test('a legacy sync with a credit landing in its middle: both count, once each, 
   }
 });
 
+test('RJ 601: two accounts\' legacy syncs at once, one held open after its purchase guard: neither waits on the other or deadlocks', { skip }, async () => {
+  // The two newest accounts hold no ledger rows, so their guards' ranges fall in one gap of the (user_id, ref) key, and
+  // each sync's rise inserts its legacy: row into that gap. A locking guard would take the gap for each, and each insert
+  // would wait on the other's: a deadlock. The guard is a plain read (lockTotals already serializes it with purchases).
+  const one = await signUp('Ledger_Gap_One');
+  const two = await signUp('Ledger_Gap_Two');
+  for (const p of [one, two]) await opening(p, 0, 0);
+  const stamp = ++stampSec;
+  const { db, state } = interleaved(/ref LIKE \?/, () => oldSync(two, { currency_amount: 70, currency_earned_alltime: 70 }));
+  const ref = await applyLegacySpSync(one.id, {
+    stats: { currency_amount: 60, currency_earned_alltime: 60, _last_updated: stamp }, keys: ['currency_amount', 'currency_earned_alltime'], lastUpdated: stamp,
+  }, { db });
+  const other = await state.during;
+  assert.equal(state.fired, true, 'the hook found the guard (the measurement works)');
+  assert.equal(state.doneInHold, true, 'the other account\'s sync did not wait on this one');
+  assert.match(ref, /^legacy:/);
+  assert.deepEqual([other.user_stats.currency_amount, other.user_stats.currency_earned_alltime], [70, 70]);
+  assert.deepEqual((await ledger(one.id)).map((r) => [r.ref, r.amount]), [[ref, 60]]);
+  assert.deepEqual((await ledger(two.id)).map((r) => [r.source, r.amount]), [['legacy_sync', 70]]);
+});
+
 test('two devices crediting one account at once, every ref its own: every entry counts', { skip }, async () => {
   const pa = ctx.pa;
   const calls = Array.from({ length: 8 }, (_, i) => [run(`pa-dev${i}-a`, 10 + i), run(`pa-dev${i}-b`, 100 + i)]);

@@ -174,9 +174,13 @@ async function applyLegacySpSync(userId, { stats, keys, lastUpdated }, { db = ge
     // RJ 601 (Wobble Planet specs/shop.md, 2.4): an account that has bought in the shop takes no currency from this
     // sync -- a device holding a balance from before a purchase would otherwise give the spend back. Neither currency
     // key is written (an all-time rise alone would be a half-rise no ledger row explains) and no legacy_sync row; the
-    // sp_ keys are written and the row restamped as ever. Read after lockTotals, which serializes it with purchases.
+    // sp_ keys are written and the row restamped as ever. A plain read, not a locking one (departure from the
+    // contract's SQL, after review): a locking read of no row takes a gap of the (user_id, ref) key that another
+    // account's legacy sync can share, and each sync's legacy: insert then waits on the other's, a deadlock. A plain read
+    // is enough: lockTotals' locking reads come first and take no snapshot, so this transaction's snapshot (the stale
+    // check's, after lockTotals) holds every purchase committed before it, and a purchase holds user_stats until commit.
     const [bought] = await conn.execute(
-      'SELECT 1 AS bought FROM payload_ledger WHERE user_id = ? AND ref LIKE ? LIMIT 1 LOCK IN SHARE MODE',
+      'SELECT 1 AS bought FROM payload_ledger WHERE user_id = ? AND ref LIKE ? LIMIT 1',
       [userId, `${P.PURCHASE_REF_PREFIX}%`],
     );
     if (bought.length) {

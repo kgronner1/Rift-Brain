@@ -558,6 +558,24 @@ test('two items at once with the balance for one: one purchased, one INSUFFICIEN
   assert.equal((await owned(io.id)).length, 2);
 });
 
+test('two fresh accounts buying at once, one held open after its ownership read: neither waits on the other or deadlocks', { skip }, async () => {
+  // The two newest accounts own nothing, so their user_items reads fall in one gap of the primary key. At REPEATABLE READ
+  // each locking read of the missing row would take that gap, and each insert would wait on the other's: a deadlock.
+  // The purchase runs READ COMMITTED, which takes no gap locks; this is the test that holds that setting.
+  const one = await signUp('Shop_Gap_One');
+  const two = await signUp('Shop_Gap_Two');
+  await fund(one, 300);
+  await fund(two, 300);
+  const { db, state } = interleaved(/FROM user_items\s+WHERE user_id = \? AND item_id = \? LOCK IN SHARE MODE/, () => buy(two, 'frame_brass', 200));
+  const first = await shop.purchaseItem(one.id, 'frame_brass', 200, { catalog: CATALOG, db });
+  const second = await state.during;
+  assert.equal(state.fired, true, 'the hook found the ownership read (the measurement works)');
+  assert.equal(state.doneInHold, true, 'the other account\'s purchase did not wait on this one');
+  assert.deepEqual([first.status, first.balance], ['purchased', 100]);
+  assert.deepEqual([code(second), second.body.data && second.body.data.status, second.body.data && second.body.data.balance], ['ok', 'purchased', 100], JSON.stringify(second.body));
+  for (const p of [one, two]) assert.deepEqual(await owned(p.id), [{ item_id: 'frame_brass', price_paid: 200, ledger_ref: 'purchase:frame_brass' }]);
+});
+
 test('a purchase and a credit at once: both land, in order, and the balance is the ledger\'s sum', { skip }, async () => {
   const jo = ctx.jo;
   await fund(jo, 300);
