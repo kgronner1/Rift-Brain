@@ -384,7 +384,7 @@ Kyler co-owns it. The brain holds what an account owns and has equipped; the cli
   `[shop] user <id>: unlocked <item>, ... (<via>)`, `[shop] user <id> equipped <item> in <slot>`, `[shop] user <id>
   cleared <slot>`; at error level `[shop] user <id>: ownership of <item> restored from its ledger row <ref>` (a hand edit
   left the row without its item: ownership comes back, nothing is charged) and `[shop] user <id>: the unlock reconcile
-  (<via>) failed: <message>`.
+  (<via>) failed: <message>`; at warn level `[match] lobby <id>: accolades from a private lobby ignored (user <id>)`.
 - **To see an account's:** `SELECT item_id, price_paid, acquired_at FROM user_items WHERE user_id = <id>`, `SELECT
   item_id, unlocked_at FROM user_item_unlocks WHERE user_id = <id>`, `SELECT slot, item_id FROM user_loadout WHERE
   user_id = <id>`; its spending is its `purchase` rows in `payload_ledger`.
@@ -396,6 +396,10 @@ purchase branch and what it writes, the races held open (one item bought five an
 the balance for one, a purchase and a credit, a delete during a purchase and an equip), the unlocks by every path, the
 loadout, the read, and every balance against its ledger. `test/payload.db.test.js` holds the legacy sync's rule;
 `test/account_delete.db.test.js`, `test/guests.db.test.js` and `ops/db/test/scrub_snapshot.sh` hold the three tables.
+End to end, Wobble Planet's `Tools/harness/stack_loop.sh` with `SHOP_ONLY=1` and `BRAIN_DIR=` at this checkout runs a
+real client (`--autoshop`) and real game servers against this brain and a MariaDB: every route and refusal, the
+unlocks by every path, the client's flush before a purchase, a lost answer, the legacy guard, deletion and the cull
+(its docs/harness-stack-loop.md, "The shop").
 
 ## Matchmaking (RJ 466, spec M4)
 
