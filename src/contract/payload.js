@@ -8,11 +8,13 @@
 //   accolade      accolade:<a user_accolades column>        one of 50, 100, 250, 500, 1000 the client, a game server
 //   carry         carry                                     integer 0..100000 (the install's local balance)  the client
 //   legacy_sync   legacy:<generated>                        written by the brain only (the single-player sync)
+//   purchase      purchase:<item id>                        -price, written by the brain only (RJ 601: a shop purchase,
+//                                                           storage/shop.js; Wobble Planet specs/shop.md, 2.4)
 
 const MAX_ENTRIES = 32;
 const REF_MAX = 64;
 
-const SOURCES = Object.freeze(['sp_run', 'accolade', 'carry', 'legacy_sync']);
+const SOURCES = Object.freeze(['sp_run', 'accolade', 'carry', 'legacy_sync', 'purchase']);
 const FROM_CLIENT = Object.freeze(['sp_run', 'accolade', 'carry']);
 const FROM_SERVER = Object.freeze(['accolade']);
 
@@ -25,6 +27,8 @@ const CARRY_REF = 'carry';
 const CARRY_MIN = 0;
 const CARRY_MAX = 100000;
 const LEGACY_REF_PREFIX = 'legacy:';
+// RJ 601: a purchase's ref is this and the item's id (one purchase per item per account, ever).
+const PURCHASE_REF_PREFIX = 'purchase:';
 
 const STATUS = Object.freeze({ APPLIED: 'applied', DUPLICATE: 'duplicate', REJECTED: 'rejected', DEFERRED: 'deferred' });
 
@@ -92,6 +96,7 @@ module.exports = {
   CARRY_MIN,
   CARRY_MAX,
   LEGACY_REF_PREFIX,
+  PURCHASE_REF_PREFIX,
   STATUS,
   REASON,
   checkEntry,
