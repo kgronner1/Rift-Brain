@@ -4,8 +4,8 @@
 //
 // - Idle: no login, no creation and no credential used for that many days (storage/users.js, IDLE_GUEST). A restore
 //   and every hourly session refresh touch a credential's last_used_at, so a guest who plays is never idle.
-// - A guest holding a seat (reserved or taken) or a ticket in the match registry is passed by, and so is one who
-//   upgraded or came back after the sweep picked it: deleteUser checks again under the row lock.
+// - A guest holding a seat (reserved or taken) or a ticket in the match registry, or in a party (RJ 604), is passed
+//   by, and so is one who upgraded or came back after the sweep picked it: deleteUser checks again under the row lock.
 // - At most BATCH a sweep, lowest id first; the rest wait for the next sweep.
 // - The first sweep runs firstMs after start() (5 minutes), then one every everyMs (an hour), by wall clock
 //   (setTimeout/setInterval, unref'd). A sweep while the last is still running does nothing.

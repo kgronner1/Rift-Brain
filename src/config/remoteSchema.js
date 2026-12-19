@@ -25,8 +25,12 @@ const ACTION_KINDS = ['dismiss', 'retry', 'open_url', 'open_store', 'login'];
 // friends (RJ 496): clients show the FRIENDS tab's friend parts, INVITE FRIENDS and the badge, and hold the social
 // long-poll, when true; when false the brain refuses every friends route but the block routes, the long-poll and
 // join_user {friend} (VALIDATION, messages.FRIENDS_OFF). Mutes and blocks keep working, and keep filtering emotes.
+// parties (RJ 604): clients show the party strip and accept invites into a party (POST /v1/party/join) when true; when
+// false the brain answers party/join {party: null} (the client follows as before) and join_party, kick and return
+// VALIDATION, holds no seat for anyone, and ends every party at its next sweep. Parties also need friends (the
+// long-poll): friends off is parties off.
 const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites',
-  'friends'];
+  'friends', 'parties'];
 // server.rate_limits: every key is per minute unless its name says otherwise; [lo, hi] for each.
 const RATE_LIMITS = Object.freeze({
   login_per_min_ip: [1, 100000],
@@ -38,6 +42,9 @@ const RATE_LIMITS = Object.freeze({
 });
 // server.guest_cull_days (RJ 493): a guest idle this long is deleted.
 const GUEST_CULL_DAYS = [1, 365];
+// server.party_away_kick_sec (RJ 604; Wobble Planet specs/friends.md, 2.9): a party member away this long is removed
+// from their party (`inactive`). The brain's alone: the client never reads it.
+const PARTY_AWAY_KICK_SEC = [30, 1800];
 const MESSAGE_MAX = 280;
 const DOCUMENT_MAX_BYTES = 64 * 1024;
 // A config document is public. Every key is a known field already (no "session_key" can get in), so what is left
@@ -297,7 +304,8 @@ function validateDocument(doc, { env, domain = DOMAIN } = {}) {
 
   if ('server' in doc && c.object('server', doc.server)) {
     const s = doc.server;
-    c.keys('server', s, ['admission', 'lobby_queue_max', 'rate_limits', 'feedback_sheet_per_day', 'guest_cull_days']);
+    c.keys('server', s, ['admission', 'lobby_queue_max', 'rate_limits', 'feedback_sheet_per_day', 'guest_cull_days',
+      'party_away_kick_sec']);
     if ('admission' in s && c.object('server.admission', s.admission)) {
       const a = s.admission;
       c.keys('server.admission', a, ['enabled', 'rate_per_min', 'burst', 'grant_ttl_sec', 'ticket_ttl_sec',
@@ -320,6 +328,7 @@ function validateDocument(doc, { env, domain = DOMAIN } = {}) {
     // RJ 489: the most feedback rows the forwarder sends to the sheet per UTC day; 0 sends none (rows wait).
     if ('feedback_sheet_per_day' in s) c.int('server.feedback_sheet_per_day', s.feedback_sheet_per_day, 0, 100000);
     if ('guest_cull_days' in s) c.int('server.guest_cull_days', s.guest_cull_days, ...GUEST_CULL_DAYS);
+    if ('party_away_kick_sec' in s) c.int('server.party_away_kick_sec', s.party_away_kick_sec, ...PARTY_AWAY_KICK_SEC);
   }
 
   checkSecrets(c, '', doc);
@@ -409,6 +418,7 @@ module.exports = {
   CLAMPS,
   FLAG_NAMES,
   GUEST_CULL_DAYS,
+  PARTY_AWAY_KICK_SEC,
   RATE_LIMITS,
   validateDocument,
   newLocks,
