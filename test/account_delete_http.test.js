@@ -42,7 +42,12 @@ function fakeAccounts(users = { 7: PASSWORD, 8: PASSWORD, 10: null }) {
 
 function fakeMatch() {
   const released = [];
-  return { released, async releasePlayer(uid) { released.push(uid); } };
+  const order = [];
+  return {
+    released, order,
+    async releasePlayer(uid) { released.push(uid); order.push(['release', uid]); },
+    async leaveParty(uid, why) { order.push(['leave party', uid, why]); },
+  };
 }
 
 function view(patch = {}) {
@@ -119,6 +124,7 @@ test('ok: {} once the account is deleted and its match seats released; one log l
   assert.deepEqual(r.body, { result: 'ok', data: {} });
   assert.deepEqual(accounts.calls, [['find', 7], ['verify', 7], ['delete', 7]]);
   assert.deepEqual(match.released, [7]);
+  assert.deepEqual(match.order, [['leave party', 7, 'account deleted'], ['release', 7]], 'RJ 604: the party first');
   assert.deepEqual(lines.filter((l) => l.startsWith('[account]')), ['[account] user 7 deleted']);
   assert.ok(lines.some((l) => /^\[v1\] r-[0-9a-f]+ DELETE \/v1\/me 200/.test(l)), 'the request line was captured (the measurement works)');
   assert.ok(!lines.join('\n').includes(PASSWORD));

@@ -29,6 +29,14 @@
 // - Friends' lobbies (RJ 602, spec 2.8): a friend in a lobby or a match carries `lobby`, the match registry's
 //   lobbyOf() without its members, and `invited`: whether a player seated there has a live invite out to the viewer
 //   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
+// - Parties (RJ 604, spec 2.9): a poll with party=1 (`party: true` here) gets the view with `party`, the match registry's
+//   partyOf() with each member's presence (as a friend's, but seen by every member, friends or not) and the call's
+//   expiresAt as `expires_in`; null outside one. While it is null, `party_exit` (the registry's partyExitOf(): why the
+//   viewer's last party ended for them, for 10 min) when there is one. The hash covers both but not the call's
+//   expires_in, which counts down. A poll without party=1 is exactly as before: no `party`, no `party_exit`, the same
+//   version. What wakes a held party poll, beside the above: partyChanged(uids) (the registry's onParty: a member
+//   joining or leaving, the lead, away, with_leader, the party's lobby and its free seats, a call made or ended, a name,
+//   a party_exit set or lapsing), and a party mate's presence (presenceChanged, through partyMates()).
 // Every clock is `now()`, and every timer goes through `timers`, so tests drive both.
 
 const crypto = require('crypto');
@@ -73,12 +81,14 @@ function idsOf(rows) {
 }
 
 // store: {socialRows(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
-// seat's lobby with its `members` | null (RJ 602); both the match registry's.
+// seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it | null,
+// partyExitOf: uid -> their party_exit | null, and partyMates: uid -> the uids in their party | null (RJ 604); all the
+// match registry's.
 function createSocialHub({
-  store = friendStore, presenceOf = () => null, lobbyOf = () => null, now = () => Date.now(), logger = log,
-  epoch = newEpoch(), timers = REAL_TIMERS,
+  store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyExitOf = () => null,
+  partyMates = () => null, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
-  const held = new Map(); // uid -> {uid, since, rows, ids, readGen, resolve, timer, signal, onAbort}
+  const held = new Map(); // uid -> {uid, since, rows, ids, readGen, party, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
   const online = new Set(); // uids last reported online, so going offline is noticed
   const invites = new Map(); // `${from}>${to}` -> {id, from, fromName, to, createdAt, expiresAt}
@@ -126,13 +136,39 @@ function createSocialHub({
     return entry;
   }
 
-  function buildView(uid, rows) {
+  // RJ 604: user <uid>'s party as their view shows it ({shown}, or null outside one; exit, their party_exit while it is
+  // null, or null), and what of it the version hashes ({hashed}: all but the call's expires_in).
+  function partyEntry(uid) {
+    const p = partyOf(uid);
+    if (!p) {
+      const exit = partyExitOf(uid);
+      return { shown: null, hashed: exit ? { exit } : null, exit: exit || null };
+    }
+    const members = p.members.map((m) => ({
+      user_id: m.user_id, username: m.username, slot: m.slot, presence: presence(m.user_id), guest: m.guest,
+      with_leader: m.with_leader, away: m.away,
+    }));
+    const shown = { id: p.id, leader: p.leader, members };
+    if (p.lobby) shown.lobby = p.lobby;
+    const hashed = { ...shown };
+    if (p.call) {
+      shown.call = { ref: p.call.ref, expires_in: Math.max(1, Math.ceil((p.call.expiresAt - now()) / 1000)) };
+      hashed.call = { ref: p.call.ref };
+    }
+    return { shown, hashed, exit: null };
+  }
+
+  // party (RJ 604): the poll sent party=1; only then does the view carry `party` (and its hash cover it).
+  function buildView(uid, rows, party = false) {
     const t = now();
     const inv = invitesTo(uid);
     const inviters = new Set(inv.map((i) => i.from));
     const friends = rows.friends.map((f) => friendEntry(f, inviters));
-    const hashed = JSON.stringify([friends, rows.incoming, rows.outgoing, rows.blocked, inv.map((i) => [i.id, i.from, i.fromName])]);
-    return {
+    const parts = [friends, rows.incoming, rows.outgoing, rows.blocked, inv.map((i) => [i.id, i.from, i.fromName])];
+    const pe = party ? partyEntry(uid) : null;
+    if (pe) parts.push(pe.hashed);
+    const hashed = JSON.stringify(parts);
+    const view = {
       version: `${epoch}.${crypto.createHash('sha256').update(hashed).digest('base64url').slice(0, 22)}`,
       friends,
       incoming: rows.incoming,
@@ -142,6 +178,11 @@ function createSocialHub({
         id: i.id, from: { user_id: i.from, username: i.fromName }, expires_in: Math.max(1, Math.ceil((i.expiresAt - t) / 1000)),
       })),
     };
+    if (pe) {
+      view.party = pe.shown;
+      if (pe.exit) view.party_exit = pe.exit;
+    }
+    return view;
   }
 
   function answerBody(view, pollAfterMs) {
@@ -176,7 +217,7 @@ function createSocialHub({
   function answer(entry, pollAfterMs = 0) {
     if (!unhold(entry)) return;
     touch(entry.uid);
-    entry.resolve(answerBody(buildView(entry.uid, entry.rows), pollAfterMs));
+    entry.resolve(answerBody(buildView(entry.uid, entry.rows, entry.party), pollAfterMs));
   }
 
   // The client went away: nothing is sent.
@@ -190,7 +231,7 @@ function createSocialHub({
   // (a deleted friend's seat going would otherwise answer with the friend still listed, offline).
   function answerIfMoved(entry) {
     if (held.get(entry.uid) !== entry || stale(entry)) return;
-    if (buildView(entry.uid, entry.rows).version !== entry.since) answer(entry);
+    if (buildView(entry.uid, entry.rows, entry.party).version !== entry.since) answer(entry);
   }
 
   async function rereadHeld(entry) {
@@ -210,9 +251,10 @@ function createSocialHub({
   }
 
   // GET /v1/me/social for account <uid>. Resolves the answer's data ({version, poll_after_ms, friends, incoming,
-  // outgoing, blocked, invites}), or null when `signal` aborted while it was held (the client went away). waitSec: the
-  // client's `wait` (clamped here). Rejects when the database read fails.
-  async function poll(uid, { since = null, waitSec = 0, signal = null } = {}) {
+  // outgoing, blocked, invites}, and with party (RJ 604: the poll's party=1) `party`, and `party_exit` when there is
+  // one), or null when `signal` aborted while it was held (the client went away). waitSec: the client's `wait` (clamped
+  // here). Rejects when the database read fails.
+  async function poll(uid, { since = null, waitSec = 0, signal = null, party = false } = {}) {
     // Gone before it began: it neither counts as activity nor takes the account's held poll from another device.
     if (signal && signal.aborted) return null;
     const mine = (seq.get(uid) || 0) + 1;
@@ -223,19 +265,19 @@ function createSocialHub({
 
     const { rows, g } = await readRows(uid);
     // A newer poll came while this one read: this is the older one now.
-    if (seq.get(uid) !== mine) return answerBody(buildView(uid, rows), SUPERSEDED_POLL_AFTER_MS);
+    if (seq.get(uid) !== mine) return answerBody(buildView(uid, rows, party), SUPERSEDED_POLL_AFTER_MS);
     if (signal && signal.aborted) {
       touch(uid);
       return null;
     }
-    const view = buildView(uid, rows);
+    const view = buildView(uid, rows, party);
     const wait = clampWait(waitSec);
     if (since !== view.version || wait === 0) {
       touch(uid);
       return answerBody(view, since === view.version ? UNHELD_POLL_AFTER_MS : 0);
     }
     return new Promise((resolve) => {
-      const entry = { uid, since, rows, ids: idsOf(rows), readGen: g, resolve, timer: null, signal, onAbort: null };
+      const entry = { uid, since, rows, ids: idsOf(rows), readGen: g, party, resolve, timer: null, signal, onAbort: null };
       held.set(uid, entry);
       entry.timer = timers.set(() => answer(entry), wait * 1000);
       if (signal) {
@@ -258,12 +300,36 @@ function createSocialHub({
     }
   }
 
-  // These players' presence may have changed: every held poll with one of them as a friend looks again.
+  // These players' presence may have changed: every held poll with one of them as a friend, or (RJ 604) a party poll
+  // with one of them in its party, looks again.
   function presenceChanged(uids) {
     const set = new Set(uids);
     for (const e of [...held.values()]) {
-      if (e.rows.friends.some((f) => set.has(f.user_id))) answerIfMoved(e);
+      if (e.rows.friends.some((f) => set.has(f.user_id)) || (e.party && inPartyWith(e.uid, set))) answerIfMoved(e);
     }
+  }
+
+  function inPartyWith(uid, set) {
+    const mates = partyMates(uid);
+    return !!mates && mates.some((m) => set.has(m));
+  }
+
+  // RJ 604: these players' party views may have changed (the registry's onParty): their held party polls look again, a
+  // microtask later, so that a poll the registry heard first (the route's notePoll, just before poll() here) is seen by
+  // the hub too, and its mates' views wake once with its presence and its away together.
+  function partyChanged(uids) {
+    const set = new Set(uids);
+    queueMicrotask(() => {
+      for (const uid of set) {
+        const e = held.get(uid);
+        if (e && e.party) answerIfMoved(e);
+      }
+    });
+  }
+
+  // RJ 604: user <uid>'s party as their view shows it (POST /v1/party/join's answer), or null.
+  function partyView(uid) {
+    return partyEntry(uid).shown;
   }
 
   function wakeInvitee(uid) {
@@ -346,7 +412,7 @@ function createSocialHub({
 
   return {
     poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait,
-    epoch,
+    epoch, partyChanged, partyView,
     start() {
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {

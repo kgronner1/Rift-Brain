@@ -44,6 +44,7 @@ src/config/env.js       every setting, from .env, validated at boot (see .env.ex
 src/db.js               the MySQL pool
 src/match/lobbies.js    the legacy brain's game instances and join queue (in process memory)
 src/match/registry.js   a new environment's lobbies, seats and lobby-wait queue, per wire protocol (RJ 466)
+src/match/parties.js    parties' membership and each member's app, in process memory; the registry owns it (RJ 604)
 src/match/manifest.js   SERVERS_DIR/manifest.json: which server binary serves which (wire, fp) (RJ 466)
 src/match/host.js       the box side: UDP port test, starting and stopping game servers (RJ 466)
 src/routes/internal/    the internal API, game server -> brain, on 127.0.0.1:INTERNAL_PORT (RJ 466)
@@ -860,3 +861,105 @@ limits, the poll held and released on a real socket, `join_user {friend}`'s outc
 lobby wait, over HTTP too), `test/friends_config.test.js`, and
 `test/friends.db.test.js` (0012, the pair rows, two requests meeting in parallel, the caps, blocks, the cascade, the
 cull, and the routes end to end, with `RJ_TEST_DB`). `ops/db/test/scrub_snapshot.sh` holds the scrub's side.
+
+## Parties (RJ 604)
+
+Stage 1 of parties: the party is one place. The contract is Wobble Planet `specs/friends.md`, section 2.9 (rewritten to
+Alex's 2026-12-17 rules); the party itself is in memory beside the lobby registry (`src/match/parties.js`, owned by
+`src/match/registry.js`), the routes are `src/routes/v1/party.js`, each member's view is the social hub's. A brain
+restart ends every party. Choices the spec leaves open are marked `(gap-fill)` in the code.
+
+- **The party:** an id (16 hex), a leader and its members, the leader included, at most 4 (`PARTY_FULL`); a player is
+  in at most one. Slots 1-4: the leader 1, the others the lowest free slot as they join; a slot is kept for good. Each
+  member keeps how they came (`friend`, an in-app invite, or `link`) and whose invite it was. Guests may be in one.
+- **Routes** (🔒, not multiplayer routes): `POST /v1/party/join {friend: <user_id>} | {invite: <id>}` -> `{party}` (the
+  caller's view of it, as the long-poll's) or `{party: null}` (the inviter cannot have a party: the client follows as
+  before, `join_user`); `POST /v1/party/leave` -> `{}`; `POST /v1/party/kick {user_id}` -> `{party}`;
+  `POST /v1/party/return {ref?}` -> `{party}`; `POST /v1/party/away` -> `{}`. Leave and away answer in a party or not, flags or
+  not, each `RATE_LIMITED` past 300 an hour (`party-leave-uid`, `party-away-uid`); kick and return are `VALIDATION` while parties are off or unless the caller leads one
+  ("You don't lead a party."), and kick also for a `user_id` that is not another member ("That pilot isn't in your
+  party.").
+- **party/join** checks, in order: the session; `VALIDATION` for the shape (exactly one of the two); `{party: null}`
+  while `flags.parties` or `flags.friends` is off; `AUTH_INVALID`; `RATE_LIMITED` past 300 an hour (`party-join-uid`);
+  for `{friend}` `ACCOUNT_REQUIRED` (a guest), `NOT_FRIENDS`, `INVITE_INVALID` (no live in-app invite from them); for
+  `{invite}` as `join_user {invite}`; `PARTY_UNAVAILABLE` (a block either way with any member; it names no one); then,
+  under the registry's lock, `{party: null}` when the inviter leads no party and their app has not polled with
+  `party=1` within 600 s, `PARTY_FULL`, `PARTY_OTHER_VERSION` (against the leader's latest protocol, else the
+  inviter's), `PARTY_MATCH_FULL` (the party is in a lobby with no free seat for the joiner). Nothing under the lock
+  reads the database: a join that put the caller in a party reads the inviter's relation and the members' blocks again
+  afterwards, and a block or unfriend that landed meanwhile takes them out again and refuses the join. Another party's
+  invite leaves the old party first (a leader's passes the lead); joining gives up the joiner's own tickets. Only a join
+  that succeeds drops the inviter's in-app invites to the caller (by a link too); a refusal or `{party: null}` keeps
+  them. A link is never used up.
+- **The party's lobby:** where the leader holds a seat of their own (a reservation or a taken seat), else where a seat
+  is kept for the leader. Every member not seated there has a seat held for them there (`call` on the seat: reserved,
+  15 s, `ADMITTED_HOLD_MS`, made again in place whenever it runs out, never once per lobby), made while the lobby has
+  room. A held seat counts for room but is not where the member is (presence, `lobbyOf()`, a follow of them, INVITE
+  ONLY's who-is-there) until they take it; the reservation sweep and a stranger's Quickplay, JOIN or lobby wait pass it
+  by. One member, one seat.
+- **Together or not at all:** while the party is in a lobby a joiner needs a free seat there: they get a held seat at
+  once, or `PARTY_MATCH_FULL` (409) "<LEADER>'s match is full. Try again when a seat opens." and nothing changes.
+- **Versions:** `PARTY_OTHER_VERSION` (409) names the inviter and says who updates: "Update Rift Jumpers to join
+  <INVITER>'s party." (`details.update` `you`, action `open_store` "Update"), "<INVITER> needs to update Rift Jumpers
+  first." (`them`, dismiss), "You and <INVITER> are on different builds of Rift Jumpers." (`both`, dismiss). A
+  protocol not known (no poll naming one) refuses no one. `error.details` is new and additive (`src/contract/envelope.js`).
+- **join_party** (`POST /v1/match/join {mode: "join_party"}`): a seat of the caller's own in the party's lobby, seated
+  or reserved, again (a fresh reservation, never a second), else the seat held or kept for them as a 60 s
+  reservation, else a free seat there, else `LOBBY_FULL`; no lobby wait. Nothing changes before a refusal (the
+  caller's other reservations go only with the seat). `VALIDATION` "You're not in a
+  party.", "You lead this party." (a leader without a kept seat) or "Parties are off right now."; `LOBBY_NOT_FOUND`
+  "<NAME> isn't in a lobby right now."; `LOBBY_WRONG_VERSION`. Never refused for an INVITE ONLY lobby's policy. A
+  leader takes their kept seat back this way, members away or not. `join_user {friend}` naming one's own leader is
+  `join_party`.
+- **The leader's other joins:** `PARTY_AWAY` (409, "Can't start or join a match with party members away.") while a
+  member is away, before anything changes; then only into a lobby with a free seat for each member: Quickplay counts
+  every member (a public lobby only with room for all, else a spawn for that many), `join_private` / `join_user` /
+  a follow that resolves are `LOBBY_FULL` "That lobby doesn't have room for your party."; a new lobby of their own
+  always fits. A member's own join (any mode but `join_party`) leaves the party first.
+- **Kept seats:** a member's seat in the party's lobby that goes (`player-left`, or a heartbeat no longer listing it)
+  is kept for them as a held seat under a new seat id until they take it back, leave or are kicked. A leader's lapsed
+  reservation is not kept. A member who cannot be given a seat there at all (their reservation lapsed unused and the
+  room went to bots or a stranger) leaves the party, `removed`.
+- **Away:** `POST /v1/party/away`, or no poll for 40 s (the hub's `ONLINE_MS`); any poll ends it. A member away for
+  `server.party_away_kick_sec` (default 120, 30..1800, counted from the away mark, else the last poll; the earlier of
+  the two when the mark came once they were away by silence; never from before they joined) is removed at the sweep,
+  `inactive`. A poll refused `RATE_LIMITED` is still word from the app. A member who never saw their party (the
+  leader it was made around, with no poll since) gets no `party_exit` when it ends.
+- **Leaving:** LEAVE; KICK (`kicked`, `by` the leader's name; a seat of their own stays theirs); the away kick; a block
+  between two members (the blocker goes, unless they lead, then the blocked one; `removed`; a mute is no block); the end
+  of a friendship (a member who came by that friend's in-app invite; `removed`); an account's delete. A leader leaving
+  passes the lead to the lowest slot not away, else the lowest slot; slots stay. A party left with one ends (`ended`
+  for that one). Anyone in a lobby stays there. A party member holds (`registry.holds()`: the guest cull passes them).
+- **BRING PARTY / ABANDON:** `POST /v1/party/return {ref?}` takes the party out of its lobby: the leader's
+  reservations and kept seat go, a seat they have taken stays theirs but no longer the party's (`parted`: not counted
+  as the party's lobby, not kept when it goes), as does every member's seat there, and every held seat goes. Given
+  `ref` (the lobby the client left), nothing happens unless the party is still in that lobby: a return sent again late
+  never takes the party out of a newer one. A lead that passes keeps the party where it is: the new leader's own seats
+  in other lobbies are `parted` when they hold a seat in the party's.
+- **The view:** `GET /v1/me/social?party=1` (exactly `1`) marks the app as one with parties for 600 s and adds `party`,
+  `null` outside one: `{id, leader, members: [{user_id, username, slot, presence, guest, with_leader, away}], lobby?:
+  {ref, kind, state, players, bots, max, access, free}, call?: {ref, expires_in}}`, members by slot. `presence` as a
+  friend's, seen by every member; `with_leader` seated (or holding a reservation) in the party's lobby; `call` the
+  viewer's own held seat. While `party` is null, `party_exit: {reason, by?, at}` (`kicked`, `inactive`, `removed`,
+  `ended`; `at` unix seconds) for 10 min, never for one's own leave. The version hashes both but not
+  `call.expires_in`. A guest polling with `party=1` gets the view instead of `ACCOUNT_REQUIRED`. Without `party=1` the
+  poll is exactly as before, its version too. What wakes a party poll: a member joining or leaving, the lead, away,
+  `with_leader`, the lobby and its free seats, a call made or ended, a name, a `party_exit` set or lapsing
+  (`registry.onParty`), a party mate's presence (`onPresence`), besides everything that wakes a poll.
+- **Config:** `flags.parties` (default true) in both sources. Off (or `flags.friends` off): party/join answers
+  `{party: null}`, join_party, kick and return `VALIDATION`, no seat is held and no member counted, and the next sweep
+  ends every party with no `party_exit` (`[party] parties are off ...`, once). `server.party_away_kick_sec` (default
+  120) in both sources; a local stack may set 30. Publish only after Wobble Planet's half has merged.
+- **Codes** (additive): `PARTY_FULL` (409), `PARTY_UNAVAILABLE` (403), `PARTY_MATCH_FULL` (409), `PARTY_OTHER_VERSION`
+  (409), `PARTY_AWAY` (409); retry never, scope request, action dismiss (`PARTY_OTHER_VERSION`'s `open_store` when the
+  joiner must update). Logs: `[party] <id> made`, `joined, slot`, `called to lobby`, `took their seat in lobby`,
+  `'s seat in lobby ... kept`, `away`, `left (<why>)`, `the lead passed to`, `returned from lobby`, `ended: <why>`.
+
+**Tests.** `test/party_registry.test.js` (the registry on a fake clock: joining, together or not at all, versions, held
+seats and their renewal, Quickplay's count, the leader's joins, PARTY_AWAY, own moves, kept seats against `player-left`
+and a stranger's Quickplay, the away kick, KICK, the new leader, return, INVITE ONLY, blocks, unfriending, party_exit,
+the flags, the hook, the guest cull, `join_user` beside it), `test/party_hub.test.js` (the view's JSON, party_exit, a
+poll without `party=1` unchanged, waking non-friend members, `expires_in` outside the hash), `test/party_http.test.js`
+(every route over HTTP, PARTY_OTHER_VERSION's details, PARTY_MATCH_FULL keeping the invite, PARTY_AWAY, the guest's
+poll, join_party, blocks, unfriending, an account's delete), `test/party_config.test.js`, `test/contract.test.js`, and
+`test/parties.db.test.js` (end to end over the real stores, with `RJ_TEST_DB`).
