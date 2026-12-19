@@ -25,7 +25,7 @@ const { route } = require('./util');
 const MINT_PER_HOUR = 30;
 const LOOKUP_PER_MIN = 60;
 const HOUR_MS = 60 * 60 * 1000;
-const INVITES_OFF = 'Invites are off right now. Share your lobby code instead.';
+const INVITES_OFF = 'Invite links are off right now.';
 
 // The origins the lookup's CORS allows: JOIN_PAGE_ORIGINS (config/env.js), else JOIN_URL_BASE's own.
 function pageOrigins(env) {

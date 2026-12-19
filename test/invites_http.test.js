@@ -118,7 +118,7 @@ test('mint: in order, AUTH_REQUIRED, flags.invites off (VALIDATION, nothing spen
   const s = await start(t, { flags: { invites: false } });
   assertError(await s.call('POST', '/v1/me/invites', { uid: 0, body: {} }), 'AUTH_REQUIRED');
   for (let i = 0; i < 40; i++) {
-    assertError(await s.mint(), 'VALIDATION', { message: 'Invites are off right now. Share your lobby code instead.' });
+    assertError(await s.mint(), 'VALIDATION', { message: 'Invite links are off right now.' });
   }
   assert.equal(s.invites.calls.mint, 0);
   s.view.flags.invites = true;
@@ -226,7 +226,7 @@ test('join_user: VALIDATION (flag off, no invite), INVITE_INVALID (unknown, expi
   const s = await start(t);
   const id = (await s.mint(7)).body.data.invite.id;
   s.view.flags.invites = false;
-  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'VALIDATION', { message: 'Invites are off right now. Share your lobby code instead.' });
+  assertError(await s.join({ mode: 'join_user', invite: id }, { uid: 8 }), 'VALIDATION', { message: 'Invite links are off right now.' });
   s.view.flags.invites = true;
   assertError(await s.join({ mode: 'join_user' }, { uid: 8 }), 'VALIDATION');
   assertError(await s.join({ mode: 'join_user', invite: 12 }, { uid: 8 }), 'VALIDATION');

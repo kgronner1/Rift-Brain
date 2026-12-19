@@ -199,7 +199,7 @@ test('party/join {friend}: {party} as the view shows it; 7 leads, the invite is 
 
 test('party/join {invite}: VALIDATION while invites are off; INVITE_INVALID (unknown, a block); your own; a guest joins by a link, the inviter a guest too', async (t) => {
   const s = await start(t, { flags: { invites: false } });
-  assertError(await s.join(8, { invite: 'abc' }), 'VALIDATION', { message: 'Invites are off right now. Share your lobby code instead.' });
+  assertError(await s.join(8, { invite: 'abc' }), 'VALIDATION', { message: 'Invite links are off right now.' });
   s.view.flags.invites = true;
   assertError(await s.join(8, { invite: 'abc' }), 'INVITE_INVALID');
   assertError(await s.join(8, { invite: newInviteId() }), 'INVITE_INVALID');
