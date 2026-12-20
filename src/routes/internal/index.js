@@ -16,11 +16,20 @@
 //   POST /internal/v1/match/accolades      {user_id, accolades}       likewise
 //     An account deleted meanwhile (RJ 473) is ignored by both: results list it in ignored_user_ids; accolades answer
 //     ok with user_accolades {} and every key in ignored_keys. Nothing is written for it.
+//     RJ 601 (Wobble Planet specs/shop.md, 2.8): the ok answer gains unlocked_items, the shop items the sync's accolades
+//     newly unlocked (storage reconcileUnlocks, via "match accolades", after the sync, whether it wrote or was stale; []
+//     when none, when the reconcile fails (logged), for a deleted account, and with the catalog closed). A private
+//     lobby's report (RJ 498: a private match earns nothing) is ignored after the user_id and seat checks: nothing
+//     recorded or unlocked, a warn line, and the deleted account's answer shape, {user_accolades: {}, ignored_keys:
+//     [every key sent but _last_updated], unlocked_items: []}.
 //   POST /internal/v1/payload/credit       {user_id, entries}         likewise (RJ 587): a seated player's paid firsts,
 //     accolade entries only (contract/payload.js FROM_SERVER); /v1/me/payload/credit's answer. A deleted account
 //     answers ok with balance 0 and every entry rejected, reason "no such user"; one with no user_stats row, INTERNAL.
 //   GET  /internal/v1/users/:id/accolades
 //   GET  /internal/v1/users/:id/player-card
+//   GET  /internal/v1/users/:id/loadout    -> {user_id, loadout} (RJ 601, specs/shop.md 2.6.5): every slot, the item id
+//     or ""; an account that does not exist answers every slot "" (as mutes answers []). No seat check. INTERNAL while
+//     the shop's catalog is invalid. Nothing reads it yet: the replication milestone will, at seat time.
 //   GET  /internal/v1/users/:id/mutes       -> {user_id, muted_user_ids}: every account with a mute or block row either
 //     way with this one (RJ 496; Wobble Planet specs/friends.md, 2.5), ascending; a deleted account answers []. The game
 //     server reads it as each account takes a seat and refuses an emote between a pair named here.
@@ -38,6 +47,8 @@ const { LOBBY_ID_RE, MAX_PLAYERS } = require('../../match/registry');
 const storage = require('../../storage');
 const { checkEntries } = require('../../contract/payload');
 const { matchModeOf } = require('../../contract/matchModes');
+const { openCatalog } = require('../../contract/shop');
+const { emptyLoadout } = require('../../storage/shop');
 const log = require('../../log');
 
 const BODY_LIMIT = '256kb';
@@ -61,8 +72,10 @@ function answer(res, r) {
   return fail(r.code, r.opts);
 }
 
-// env: {LOBBY_MASTER_KEY}. match: the registry. store: the storage functions (tests inject stand-ins).
-function createInternalRouter({ env, match, config = () => ({ messages: {} }), store = storage }) {
+// env: {LOBBY_MASTER_KEY}. match: the registry. store: the storage functions (tests inject stand-ins); RJ 601 asks it
+// for reconcileUnlocks and getLoadout too. catalog: the shop's one catalog handle (contract/shop.js openCatalog(): the
+// brain's main() opens it once; a test passes its own).
+function createInternalRouter({ env, match, config = () => ({ messages: {} }), store = storage, catalog = openCatalog() }) {
   if (!env.LOBBY_MASTER_KEY) throw new Error('/internal/v1 needs LOBBY_MASTER_KEY');
   const router = express.Router();
   router.use(requestId());
@@ -121,13 +134,28 @@ function createInternalRouter({ env, match, config = () => ({ messages: {} }), s
     const b = body(req);
     if (!Number.isInteger(b.user_id) || b.user_id <= 0) fail('VALIDATION', { message: 'Send {user_id, accolades}.' });
     if (!match.verifiedSeat(req.lobbyId, b.user_id)) fail('VALIDATION', { message: 'That player has no seat in this lobby.', status: 403 });
+    const keysSent = () => (isObject(b.accolades) ? Object.keys(b.accolades).filter((k) => k !== '_last_updated') : []);
+    // RJ 601 / RJ 498: a private match earns nothing; its game server never reports one, and should it, nothing is
+    // recorded or unlocked.
+    if (match.isPrivate(req.lobbyId)) {
+      log.warn(`[match] lobby ${req.lobbyId}: accolades from a private lobby ignored (user ${b.user_id})`);
+      sendOk(res, { user_accolades: {}, ignored_keys: keysSent(), unlocked_items: [] });
+      return;
+    }
     if (!(await store.userExists(b.user_id))) {
-      const keys = isObject(b.accolades) ? Object.keys(b.accolades).filter((k) => k !== '_last_updated') : [];
-      sendOk(res, { user_accolades: {}, ignored_keys: keys });
+      sendOk(res, { user_accolades: {}, ignored_keys: keysSent(), unlocked_items: [] });
       return;
     }
     const r = await store.playerAccoladesSync({ user_id: b.user_id, accolades: b.accolades });
-    sendOk(res, { user_accolades: r.user_accolades, ignored_keys: r.ignored_keys });
+    let unlocked = [];
+    if (catalog.open) {
+      try {
+        unlocked = await store.reconcileUnlocks(b.user_id, { via: 'match accolades', catalog });
+      } catch (error) {
+        log.error(`[shop] user ${b.user_id}: the unlock reconcile (match accolades) failed: ${error && error.message}`);
+      }
+    }
+    sendOk(res, { user_accolades: r.user_accolades, ignored_keys: r.ignored_keys, unlocked_items: unlocked });
   }));
 
   router.post('/payload/credit', route(async (req, res) => {
@@ -154,6 +182,13 @@ function createInternalRouter({ env, match, config = () => ({ messages: {} }), s
     const card = await store.getPlayerCard(requireUserId(req.params.id));
     if (!card) fail('VALIDATION', { message: "That player doesn't exist.", status: 404 });
     sendOk(res, { user_id: Number(card.user_id), equipped_accolade_key: card.equipped_accolade_key });
+  }));
+
+  router.get('/users/:id/loadout', route(async (req, res) => {
+    if (!catalog.open) fail('INTERNAL');
+    const userId = requireUserId(req.params.id);
+    const loadout = await store.getLoadout(userId, { catalog });
+    sendOk(res, { user_id: userId, loadout: loadout || emptyLoadout() });
   }));
 
   router.get('/users/:id/mutes', route(async (req, res) => {

@@ -29,6 +29,8 @@ const { registerFeedbackRoutes } = require('./feedback');
 const { registerInviteRoutes, registerPublicInviteRoutes } = require('./invites');
 const { registerFriendRoutes } = require('./friends');
 const { registerPartyRoutes } = require('./party');
+const { registerShopRoutes } = require('./shop');
+const { openCatalog } = require('../../contract/shop');
 const { createSocialHub } = require('../../social/hub');
 const { createAdmission } = require('../../admission/admission');
 
@@ -46,8 +48,11 @@ function rateLimited(r) {
 // /v1/session/revoke (RJ 506); inviteStore: for the invites table (RJ 458); payloadStore: for the payload ledger
 // behind /v1/me/payload/credit (RJ 587); friendStore: for friendships and user_blocks (RJ 496, storage/friends.js).
 // social: the social hub (RJ 496); without one the router makes its own over friendStore and the registry's presence
-// (its sweep is not started: tests call sweep()).
-function createV1Router({ env, remote, now = () => Date.now(), limiter = createRateLimiter({ now }), match = null, findUser, admission, feedbackStore, accountStore, credentialStore, inviteStore, payloadStore, friendStore, social }) {
+// (its sweep is not started: tests call sweep()). RJ 601 (Wobble Planet specs/shop.md, 2.6): shopStore, for the shop's
+// tables (storage/shop.js: getShopView, purchaseItem, equipItem, getLoadout, reconcileUnlocks); accoladeStore, for
+// the accolade sync behind /v1/me/accolades/sync (playerAccoladesSync); catalog, the shop's one catalog handle
+// (contract/shop.js openCatalog(): the brain's main() opens it once; a test passes its own).
+function createV1Router({ env, remote, now = () => Date.now(), limiter = createRateLimiter({ now }), match = null, findUser, admission, feedbackStore, accountStore, credentialStore, inviteStore, payloadStore, friendStore, social, shopStore, accoladeStore, catalog = openCatalog() }) {
   if (!env.SESSION_KEY) throw new Error('/v1 needs SESSION_KEY');
   const config = () => remote.current();
   admission = admission || createAdmission({ env, config, now });
@@ -56,6 +61,8 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   const invites = inviteStore ? { invites: inviteStore } : {};
   const friends = friendStore ? { friends: friendStore } : {};
   const accounts = accountStore ? { accounts: accountStore } : {};
+  const shop = shopStore ? { shop: shopStore } : {};
+  const accolades = accoladeStore ? { accolades: accoladeStore } : {};
   if (!social) {
     const presenceOf = match && typeof match.presenceOf === 'function' ? match.presenceOf : undefined;
     const lobbyOf = match && typeof match.lobbyOf === 'function' ? match.lobbyOf : undefined;
@@ -79,7 +86,8 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   };
   registerSessionRoutes(router, { ...deps, ...(credentialStore ? { credentials: credentialStore } : {}) });
   registerAccountRoutes(router, deps);
-  registerMeRoutes(router, { ...deps, match, social, ...accounts, ...(payloadStore ? { payload: payloadStore } : {}) });
+  registerMeRoutes(router, { ...deps, match, social, ...accounts, ...shop, ...accolades, catalog, ...(payloadStore ? { payload: payloadStore } : {}) });
+  registerShopRoutes(router, { ...deps, ...accounts, ...shop, catalog });
   registerUserRoutes(router, deps);
   registerInviteRoutes(router, { ...deps, ...invites });
   registerFriendRoutes(router, { ...deps, social, match, ...friends, ...accounts });

@@ -19,7 +19,10 @@ const { SESSION_KEY, JOIN_KEY, LOBBY_MASTER_KEY, FP_A, ENV, makeRegistry, beat, 
 const URL_ENV = process.env.RJ_TEST_DB;
 const skip = URL_ENV ? false : 'RJ_TEST_DB is not set';
 const PASSWORD = 'doomed pilot password';
-const TABLES = ['users', 'user_credentials', 'user_player_card', 'user_accolades_time_earned', 'user_accolades', 'user_stats', 'payload_ledger'];
+const TABLES = [
+  'users', 'user_credentials', 'user_player_card', 'user_accolades_time_earned', 'user_accolades', 'user_stats', 'payload_ledger',
+  'user_item_unlocks', 'user_items', 'user_loadout',
+];
 const MATCH_STATS = {
   currencyDelta: 0, matchOutcome: 1, numJumps: 5, numHits: 0, numMisses: 0, numHitsReceived: 0, numKills: 0,
   numUniquePlayersKilled: 0, numDeaths: 0, numDeathsByOtherPlayers: 0, matchDurationSec: 60, timeSpentAliveSec: 60,
@@ -114,9 +117,10 @@ async function rowsOf(uid) {
   return out;
 }
 
-const ALL_ROWS = (credentials, ledger) => ({
+// shop: the RJ 601 rows (an unlock, an item and its loadout slot), each 1 or 0.
+const ALL_ROWS = (credentials, ledger, shop = 0) => ({
   users: 1, user_credentials: credentials, user_player_card: 1, user_accolades_time_earned: 1, user_accolades: 1, user_stats: 1,
-  payload_ledger: ledger,
+  payload_ledger: ledger, user_item_unlocks: shop, user_items: shop, user_loadout: shop,
 });
 const NO_ROWS = Object.fromEntries(TABLES.map((t) => [t, 0]));
 
@@ -167,6 +171,15 @@ test('setup: a doomed account with data everywhere, a second device, feedback, a
     { ref: 'run:doomed-run-1', source: 'sp_run', amount: 40 }, { ref: 'carry', source: 'carry', amount: 100 },
   ] } });
   assert.deepEqual(paid.body.data.entries.map((e) => e.status), ['applied', 'applied']);
+  // RJ 601: Ghost's sync above unlocked decor_ghost_veil; a top-up and a purchase (ledger rows 3 and 4), its item equipped.
+  assert.deepEqual((await q('SELECT item_id FROM user_item_unlocks WHERE user_id = ?', [d.id])).map((x) => x.item_id), ['decor_ghost_veil']);
+  const bought = await http(ctx.pub, 'POST', '/v1/shop/purchase', { headers: me, body: { item_id: 'vfx_ion_trail', price: 400 } });
+  assert.equal(code(bought), 'INSUFFICIENT_PAYLOAD', 'the control: 100 (the carry tops 40 up to 100) does not buy 400');
+  const topUp = await http(ctx.pub, 'POST', '/v1/me/payload/credit', { headers: me, body: { entries: [{ ref: 'run:doomed-run-2', source: 'sp_run', amount: 100 }] } });
+  assert.deepEqual(topUp.body.data.entries.map((e) => e.status), ['applied']);
+  const got = await http(ctx.pub, 'POST', '/v1/shop/purchase', { headers: me, body: { item_id: 'frame_brass', price: 200 } });
+  assert.deepEqual([code(got), got.body.data.status, got.body.data.balance], ['ok', 'purchased', 0], JSON.stringify(got.body));
+  assert.equal(code(await http(ctx.pub, 'PUT', '/v1/me/loadout', { headers: me, body: { slot: 'card_frame', item_id: 'frame_brass' } })), 'ok');
 
   // Feedback: one sent through the route (pending), one the sheet already holds (sent), and the bystander's.
   ctx.fbPending = uuid();
@@ -192,7 +205,7 @@ test('setup: a doomed account with data everywhere, a second device, feedback, a
   const mine = [...ctx.doomedSeat.lobby.seats.values()].filter((s) => s.uid === d.id).map((s) => s.status).sort();
   assert.deepEqual(mine, ['reserved', 'seated']);
 
-  assert.deepEqual(await rowsOf(d.id), ALL_ROWS(2, 2));
+  assert.deepEqual(await rowsOf(d.id), ALL_ROWS(2, 4, 1));
   const board = await http(ctx.pub, 'GET', '/v1/leaderboards/sp_most_jumps_in_a_run?limit=5', { headers: headers(d.install) });
   assert.equal(board.body.data.list[0].user_id, d.id, 'the doomed pilot leads the board before the delete (the measurement works)');
 });
@@ -203,7 +216,7 @@ test('a wrong password changes nothing and says so; a missing one is VALIDATION'
   assert.deepEqual([code(wrong), wrong.status, wrong.body.error.message], ['AUTH_INVALID', 401, "That password isn't right."]);
   const missing = await http(ctx.pub, 'DELETE', '/v1/me', { headers: headers(d.install, { token: d.session }), body: {} });
   assert.equal(code(missing), 'VALIDATION');
-  assert.deepEqual(await rowsOf(d.id), ALL_ROWS(2, 2));
+  assert.deepEqual(await rowsOf(d.id), ALL_ROWS(2, 4, 1));
   assert.equal(ctx.lines.some((l) => l.startsWith('[account]')), false);
 });
 
@@ -288,7 +301,7 @@ test('the internal API ignores the deleted player\'s results and accolades and r
 
   const acc = await http(ctx.int, 'POST', '/internal/v1/match/accolades', { headers: ctx.lh, body: { user_id: d.id, accolades: { _last_updated: 9, Ghost: 4 } } });
   assert.equal(acc.status, 200);
-  assert.deepEqual(acc.body.data, { user_accolades: {}, ignored_keys: ['Ghost'] });
+  assert.deepEqual(acc.body.data, { user_accolades: {}, ignored_keys: ['Ghost'], unlocked_items: [] });
   const accOther = await http(ctx.int, 'POST', '/internal/v1/match/accolades', { headers: ctx.lh, body: { user_id: ctx.other.id, accolades: { _last_updated: 9 } } });
   assert.ok('Ghost' in accOther.body.data.user_accolades, 'a live player\'s accolades still answer the full map');
 

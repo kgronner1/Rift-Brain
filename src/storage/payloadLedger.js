@@ -13,7 +13,7 @@
 
 const crypto = require('crypto');
 const { getDB } = require('../db');
-const { loadAccoladeColumns, quoteColumn } = require('./columns');
+const { loadAccoladeColumns, quoteColumn, SP_SYNC_CURRENCY_COLUMNS } = require('./columns');
 const log = require('../log');
 const P = require('../contract/payload');
 
@@ -58,6 +58,19 @@ async function insertRow(conn, userId, { ref, source, amount, balanceAfter }) {
   }
 }
 
+// RJ 601: what the account has spent in the shop, its purchase rows' sum negated. A carry is measured against the balance
+// plus this -- what the account would hold had it never bought -- so a carry that lands after a purchase (an old install
+// of the account updating later, whose carry the account never had) cannot give the spend back. With no purchase it is
+// 0, and the carry is RJ 587's. A plain read, as the legacy sync's guard: called after lockTotals, whose locking reads
+// take no snapshot, so it holds every purchase committed before the lock, and a purchase holds user_stats until commit.
+async function purchasesSpent(conn, userId) {
+  const [rows] = await conn.execute(
+    'SELECT COALESCE(-SUM(amount), 0) AS spent FROM payload_ledger WHERE user_id = ? AND ref LIKE ?',
+    [userId, `${P.PURCHASE_REF_PREFIX}%`],
+  );
+  return Math.max(0, Number(rows[0] && rows[0].spent) || 0);
+}
+
 async function refHeld(conn, userId, ref) {
   const [rows] = await conn.execute('SELECT 1 AS held FROM payload_ledger WHERE user_id = ? AND ref = ? LIMIT 1', [userId, ref]);
   return rows.length > 0;
@@ -75,7 +88,8 @@ function summary(out) {
 // or null when the account is gone (each route answers that its own way). An account with no user_stats row throws,
 // as the single-player sync does: nothing is applied, and the call fails rather than telling the client to drop its
 // entries.
-//   applied     inserted now; credited is what it added (a carry adds max(0, amount - the balance at that point))
+//   applied     inserted now; credited is what it added (a carry adds max(0, amount - (the balance at that point + the
+//               account's spending in the shop): purchasesSpent)
 //   duplicate   the account already holds that ref; nothing added
 //   rejected    invalid (reason); the client drops it
 //   deferred    an accolade the account has not recorded yet (user_accolades count < 1); sent again later
@@ -99,6 +113,7 @@ async function applyPayloadEntries(userId, entries, { from = 'client', db = getD
       return null;
     }
     if (totals.missing) throw new Error('No matching user stats found.');
+    const spent = checks.some((c, i) => c.ok && entries[i].source === 'carry') ? await purchasesSpent(conn, userId) : 0;
     let counts = {};
     if (known.length) {
       const [rows] = await conn.execute(`SELECT ${known.map(quoteColumn).join(', ')} FROM user_accolades WHERE user_id = ?`, [userId]);
@@ -123,7 +138,7 @@ async function applyPayloadEntries(userId, entries, { from = 'client', db = getD
           : { ref: e.ref, status: P.STATUS.DEFERRED, reason: P.REASON.NOT_RECORDED });
         continue;
       }
-      const credited = e.source === 'carry' ? Math.max(0, e.amount - amount) : e.amount;
+      const credited = e.source === 'carry' ? Math.max(0, e.amount - (amount + spent)) : e.amount;
       if (!(await insertRow(conn, userId, { ref: e.ref, source: e.source, amount: credited, balanceAfter: amount + credited }))) {
         out.push({ ref: e.ref, status: P.STATUS.DUPLICATE });
         continue;
@@ -171,6 +186,31 @@ async function applyLegacySpSync(userId, { stats, keys, lastUpdated }, { db = ge
       await conn.rollback();
       return null;
     }
+    // RJ 601 (Wobble Planet specs/shop.md, 2.4): an account that has bought in the shop takes no currency from this
+    // sync -- a device holding a balance from before a purchase would otherwise give the spend back. Neither currency
+    // key is written (an all-time rise alone would be a half-rise no ledger row explains) and no legacy_sync row; the
+    // sp_ keys are written and the row restamped as ever. A plain read, not a locking one (departure from the
+    // contract's SQL, after review): a locking read of no row takes a gap of the (user_id, ref) key that another
+    // account's legacy sync can share, and each sync's legacy: insert then waits on the other's, a deadlock. A plain read
+    // is enough: lockTotals' locking reads come first and take no snapshot, so this transaction's snapshot (the stale
+    // check's, after lockTotals) holds every purchase committed before it, and a purchase holds user_stats until commit.
+    const [bought] = await conn.execute(
+      'SELECT 1 AS bought FROM payload_ledger WHERE user_id = ? AND ref LIKE ? LIMIT 1',
+      [userId, `${P.PURCHASE_REF_PREFIX}%`],
+    );
+    if (bought.length) {
+      const spKeys = keys.filter((k) => !SP_SYNC_CURRENCY_COLUMNS.includes(k));
+      const sets = spKeys.map((k) => `${quoteColumn(k)} = ?`);
+      await conn.execute(`UPDATE user_stats SET ${[...sets, '_last_updated = NOW()'].join(', ')} WHERE user_id = ?;`,
+        [...spKeys.map((k) => stats[k]), userId]);
+      await conn.commit();
+      // Gap-fill: <n> is the currency_amount sent (the all-time total when that alone was sent), <m> the brain's.
+      const amountSent = keys.includes('currency_amount');
+      const sent = Math.round(Number(stats[amountSent ? 'currency_amount' : 'currency_earned_alltime']));
+      const held = amountSent ? totals.amount : totals.earned;
+      log.info(`[payload] user ${userId}: a legacy single-player sync's currency was not taken: the account has bought in the shop (it sent ${sent}; the brain holds ${held})`);
+      return null;
+    }
     let amount = totals.amount;
     let earned = totals.earned;
     const fields = [];
@@ -206,4 +246,7 @@ module.exports = {
   applyPayloadEntries,
   applyLegacySpSync,
   noSuchUserAnswer,
+  // RJ 601: the shop's purchase (storage/shop.js) takes the same locks and writes its row the same way.
+  lockTotals,
+  insertLedgerRow: insertRow,
 };

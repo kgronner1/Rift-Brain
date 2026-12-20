@@ -373,6 +373,8 @@ async function findAccount(userId, db = getDB()) {
 const USER_TABLES = Object.freeze([
   { table: 'user_blocks', columns: ['user_id', 'other_id'] },
   { table: 'friendships', columns: ['user_lo', 'user_hi'] },
+  // RJ 601: the shop's, each before the table its foreign key references (user_loadout -> user_items -> payload_ledger).
+  'user_loadout', 'user_items', 'user_item_unlocks',
   'payload_ledger', 'invites', 'user_credentials', 'user_player_card', 'user_accolades_time_earned', 'user_accolades', 'user_stats',
 ].map((t) => (typeof t === 'string' ? { table: t, columns: ['user_id'] } : t)));
 
@@ -385,7 +387,7 @@ const IDLE_GUEST = `u.is_guest = 1
   AND NOT EXISTS (SELECT 1 FROM user_credentials c WHERE c.user_id = u.user_id AND c.last_used_at >= NOW() - INTERVAL ? DAY)`;
 
 // The hard delete, in one transaction: every per-user row and the users row (so every credential, invite, payload
-// ledger row, friendship, mute and block either way, and the leaderboard entries with user_stats), and the user's feedback kept but anonymised. Returns false when there was
+// ledger row, shop unlock, owned item and loadout slot (RJ 601), friendship, mute and block either way, and the leaderboard entries with user_stats), and the user's feedback kept but anonymised. Returns false when there was
 // no such user. Usable outside a request (db: a pool); the caller logs and releases the user's match seats.
 // idleGuestDays (the guest cull, RJ 493): delete only while the user is still a guest idle that long, checked under
 // the row lock, so a guest who upgrades or comes back after the cull picked it is kept.

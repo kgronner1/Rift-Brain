@@ -263,6 +263,35 @@ const CODES = Object.freeze({
     scope: 'request',
     action: { kind: 'dismiss' },
   },
+  // RJ 601 (the shop; Wobble Planet specs/shop.md, 2.7). Their statuses are gap-fills: the client keys on the body.
+  // Each carries its own details and no details.reason. ITEM_LOCKED: POST /v1/shop/purchase of an accolade item whose
+  // accolade the account has not earned; details.accolade_key.
+  ITEM_LOCKED: {
+    status: 403,
+    channels: ['http'],
+    message: "Earn this item's accolade to unlock it.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // A purchase the brain's balance does not cover; details.balance, details.price.
+  INSUFFICIENT_PAYLOAD: {
+    status: 409,
+    channels: ['http'],
+    message: "You don't have enough payload for that yet.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
+  // A purchase whose price is not the catalog's; details.price (the catalog's now).
+  PRICE_CHANGED: {
+    status: 409,
+    channels: ['http'],
+    message: "That item's price has changed. Check the new price and try again.",
+    retry: { kind: 'never' },
+    scope: 'request',
+    action: { kind: 'dismiss' },
+  },
   INTERNAL: {
     status: 500,
     channels: ['http'],

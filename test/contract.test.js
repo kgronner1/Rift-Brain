@@ -41,6 +41,10 @@ const SPEC_4_3 = {
   PARTY_MATCH_FULL: ['never', 'request', 'dismiss'],
   PARTY_OTHER_VERSION: ['never', 'request', 'dismiss'], // open_store when the joiner must update: the brain picks
   PARTY_AWAY: ['never', 'request', 'dismiss'],
+  // RJ 601, additive (Wobble Planet specs/shop.md, 2.7).
+  ITEM_LOCKED: ['never', 'request', 'dismiss'],
+  INSUFFICIENT_PAYLOAD: ['never', 'request', 'dismiss'],
+  PRICE_CHANGED: ['never', 'request', 'dismiss'],
   HANDSHAKE_UNSUPPORTED: ['never', 'multiplayer', 'open_store'],
   WIRE_MISMATCH: ['never', 'multiplayer', 'open_store'], // dismiss when the client is newer
   JOIN_TOKEN_INVALID: ['never', 'request', 'retry'],
@@ -113,6 +117,20 @@ test('RJ 604: the party codes have spec 2.9\'s status and default text', () => {
   for (const [code, [status, message]] of Object.entries(table)) {
     assert.deepEqual([CODES[code].status, CODES[code].message, CODES[code].channels], [status, message, ['http']], code);
   }
+});
+
+test('RJ 601: the shop codes have specs/shop.md 2.7\'s status and default text', () => {
+  const table = {
+    ITEM_LOCKED: [403, "Earn this item's accolade to unlock it."],
+    INSUFFICIENT_PAYLOAD: [409, "You don't have enough payload for that yet."],
+    PRICE_CHANGED: [409, "That item's price has changed. Check the new price and try again."],
+  };
+  for (const [code, [status, message]] of Object.entries(table)) {
+    assert.deepEqual([CODES[code].status, CODES[code].message, CODES[code].channels], [status, message, ['http']], code);
+    assert.equal(CODES[code].title, undefined, `${code}: no title`);
+  }
+  const e = buildError('INSUFFICIENT_PAYLOAD', { details: { balance: 120, price: 200 } }, { ref: 'r-5' }).body.error;
+  assert.deepEqual([e.code, e.details], ['INSUFFICIENT_PAYLOAD', { balance: 120, price: 200 }]);
 });
 
 test('statuses: 429 and 503 carry Retry-After only with retry after (spec 4.2: the client reads it as retry.after)', () => {

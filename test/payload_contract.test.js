@@ -14,7 +14,7 @@ test('the numbers the client holds too', () => {
   assert.deepEqual([P.RUN_MIN, P.RUN_MAX], [1, 5000]);
   assert.deepEqual(P.ACCOLADE_AMOUNTS, [50, 100, 250, 500, 1000]);
   assert.deepEqual([P.CARRY_REF, P.CARRY_MIN, P.CARRY_MAX], ['carry', 0, 100000]);
-  assert.deepEqual(P.SOURCES, ['sp_run', 'accolade', 'carry', 'legacy_sync']);
+  assert.deepEqual(P.SOURCES, ['sp_run', 'accolade', 'carry', 'legacy_sync', 'purchase']);
   assert.deepEqual(P.FROM_CLIENT, ['sp_run', 'accolade', 'carry']);
   assert.deepEqual(P.FROM_SERVER, ['accolade']);
   assert.deepEqual(Object.values(P.STATUS), ['applied', 'duplicate', 'rejected', 'deferred']);

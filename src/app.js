@@ -24,6 +24,8 @@ const { createFeedbackSheetStore } = require('./storage/feedback');
 const { createGuestCull } = require('./guests/cull');
 const { createInviteSweep } = require('./invites/sweep');
 const { createSocialHub } = require('./social/hub');
+const { openCatalog } = require('./contract/shop');
+const { logCatalogOpened, checkCatalogSources } = require('./storage/shop');
 
 // Ensure fatal errors have a dedicated log file outside stdout/stderr.
 const fatalLogDir = path.join(__dirname, '..', 'logs');
@@ -82,7 +84,7 @@ function createPublicApp(lobbies, { v1 } = {}) {
   return app;
 }
 
-// The internal app (game server -> brain, 127.0.0.1 only; spec 4.11). internal: {env, match, config?, store?}.
+// The internal app (game server -> brain, 127.0.0.1 only; spec 4.11). internal: {env, match, config?, store?, catalog?}.
 function createInternalApp(internal) {
   const app = express();
   if (internal) app.use('/internal/v1', createInternalRouter(internal));
@@ -148,8 +150,12 @@ async function main() {
     config,
     followWindowMs: env.FOLLOW_WINDOW_SEC * 1000,
   });
+  // RJ 601: the shop's catalog, opened once and handed to both routers (Wobble Planet specs/shop.md, 2.2). An invalid
+  // file closes the shop, not the brain: its routes answer INTERNAL and the accolade answers carry unlocked_items [].
+  const catalog = openCatalog();
+  logCatalogOpened(catalog);
   // The internal listener first: lobbies that outlived the last brain heartbeat into it from the first moment.
-  await listen(createInternalApp({ env, match, config }), env.INTERNAL_PORT, '127.0.0.1', 'internal');
+  await listen(createInternalApp({ env, match, config, catalog }), env.INTERNAL_PORT, '127.0.0.1', 'internal');
   match.start();
   const admission = createAdmission({ env, config });
   admission.start();
@@ -162,7 +168,10 @@ async function main() {
   match.onPresence(social.presenceChanged);
   match.onParty(social.partyChanged);
   social.start();
-  await listen(createPublicApp(null, { v1: { env, remote, match, admission, social } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  // RJ 601: each accolade item's key against the two accolade tables; never throws, and closes nothing (such an item
+  // stays locked). Not awaited: the rest of the boot does not wait on it.
+  checkCatalogSources(catalog);
   startFeedbackForwarder(env, config);
   // RJ 493: idle guests, first after GUEST_CULL_FIRST_SEC, then every GUEST_CULL_EVERY_SEC.
   createGuestCull({ config, match, social, firstMs: env.GUEST_CULL_FIRST_SEC * 1000, everyMs: env.GUEST_CULL_EVERY_SEC * 1000 }).start();

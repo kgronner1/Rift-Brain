@@ -9,4 +9,5 @@ module.exports = {
   ...require('./invites'),
   ...require('./payloadLedger'),
   ...require('./friends'),
+  ...require('./shop'),
 };

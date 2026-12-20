@@ -1,7 +1,7 @@
 'use strict';
 // The signed-in player's own data (spec 4.10), every route behind a session:
 //   POST   /v1/me/sp-stats/sync      {stats:{...,_last_updated}}      -> {user_stats, ignored_keys}
-//   POST   /v1/me/accolades/sync     {accolades:{...,_last_updated}}  -> {user_accolades, ignored_keys}
+//   POST   /v1/me/accolades/sync     {accolades:{...,_last_updated}}  -> {user_accolades, ignored_keys, unlocked_items}
 //   PUT    /v1/me/player-card        {equipped_accolade_key}          -> {equipped_accolade_key}
 //   DELETE /v1/me                    {password}                       -> {}   (RJ 473: the account's hard delete)
 //   POST   /v1/me/upgrade            {username, email, password}      -> {user:{id, username, guest:false}}   (RJ 493)
@@ -32,15 +32,23 @@
 // answer is applied (credited), duplicate, rejected (reason) or deferred, in order. Like the syncs: no rate limit, no
 // admission, AUTH_INVALID for a gone account (a delete that lands after liveAccount's check too), and INTERNAL for an
 // account with no user_stats row, so the client keeps its entries.
+//
+// POST /v1/me/accolades/sync (RJ 601, Wobble Planet specs/shop.md 2.8): after the sync returns -- whether it wrote or
+// was refused as stale -- the shop's unlock reconcile (storage/shop.js reconcileUnlocks, via "accolade sync"), whose
+// newly unlocked item ids the answer carries as unlocked_items ([] when none, always present). A reconcile that fails is
+// logged and answered [] (the accolades are written and must not be sent again for it; the next shop read finds the
+// unlock). With the catalog closed it is not called and the answer carries []. The reconcile lives here, not in
+// playerAccoladesSync, so the legacy route that also calls that keeps its answer's shape.
 
 const { fail, sendOk } = require('../../contract/envelope');
 const log = require('../../log');
 const storage = require('../../storage');
-const { singlePlayerStatsSync, playerAccoladesSync, equipPlayerCard } = storage;
+const { singlePlayerStatsSync, equipPlayerCard } = storage;
 const { PASSWORD_MAX } = require('./session');
 const { accountLimits, checkFieldMax, withRules } = require('./accounts');
 const { route, body } = require('./util');
 const { checkEntries } = require('../../contract/payload');
+const { openCatalog } = require('../../contract/shop');
 
 const WRONG_PASSWORD = "That password isn't right.";
 const HAS_LOGIN = 'This account already has a login.';
@@ -50,7 +58,12 @@ const HAS_LOGIN = 'This account already has a login.';
 // match: the registry (match/registry.js), or null.
 // payload: { applyPayloadEntries } (storage/payloadLedger.js); tests pass their own.
 // social: the social hub (RJ 496: a delete wakes the polls of the account's friends), or null.
-function registerMeRoutes(router, { requireSession, config, limiter, rateLimited, match = null, social = null, accounts = storage, payload = storage }) {
+// shop: { reconcileUnlocks } (storage/shop.js); accolades: { playerAccoladesSync } (storage/accolades.js); catalog: the
+// shop's catalog handle (RJ 601). Tests pass their own.
+function registerMeRoutes(router, {
+  requireSession, config, limiter, rateLimited, match = null, social = null, accounts = storage, payload = storage,
+  shop = storage, accolades = storage, catalog = openCatalog(),
+}) {
   const liveAccount = route(async (req, res, next) => {
     if (!(await accounts.userExists(req.session.uid))) fail('AUTH_INVALID');
     next();
@@ -62,8 +75,17 @@ function registerMeRoutes(router, { requireSession, config, limiter, rateLimited
   }));
 
   router.post('/me/accolades/sync', requireSession, liveAccount, route(async (req, res) => {
-    const r = await playerAccoladesSync({ user_id: req.session.uid, accolades: body(req).accolades });
-    sendOk(res, { user_accolades: r.user_accolades, ignored_keys: r.ignored_keys });
+    const uid = req.session.uid;
+    const r = await accolades.playerAccoladesSync({ user_id: uid, accolades: body(req).accolades });
+    let unlocked = [];
+    if (catalog.open) {
+      try {
+        unlocked = await shop.reconcileUnlocks(uid, { via: 'accolade sync', catalog });
+      } catch (error) {
+        log.error(`[shop] user ${uid}: the unlock reconcile (accolade sync) failed: ${error && error.message}`);
+      }
+    }
+    sendOk(res, { user_accolades: r.user_accolades, ignored_keys: r.ignored_keys, unlocked_items: unlocked });
   }));
 
   const payloadShape = (req, res, next) => {
