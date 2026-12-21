@@ -8,7 +8,7 @@
   "gates": {
     "min_build": { "default": 0, "android": 29922974, "ios": 0 },
     "min_build_multiplayer": { "default": 0, "android": 29922974, "ios": 0 },
-    "min_wire": 13,
+    "min_wire": 15,
     "maintenance": { "active": false, "scope": "multiplayer", "title": "", "message": "", "ends_at": null }
   },
   "notice": { "id": "", "level": "info", "message": "", "url": "", "dismissible": true },
