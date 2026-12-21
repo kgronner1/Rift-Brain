@@ -8,18 +8,20 @@
 //   in that party, whatever took them out of it (the registry's onParty: partyChanged()); joining another party at once
 //   closes it too (gap-fill: a client opens a new one for its new party). Each account has one: a newer one replaces it.
 // - Where a member's ship is is kept on their connection (`planet`, "" until they say), so it goes with it: "" is "not
-//   on the menu", for one not connected and for one who has said nothing yet (a replacement included).
+//   on the menu", for one not connected and for one who has said nothing yet (a replacement included). It goes when
+//   their close frame arrives ('closing'), not when TCP has ended, which their end can put off.
 // - Membership is read again at every message, not only when the registry tells: a member taken out while one of its
 //   operations is still running (a spawn) is heard no more, and hears no more.
-// - The session is checked when the connection opens, not after (gap-fill: as a held poll's is), and neither are the
-//   client headers' gates (gap-fill: being in a party took /v1 calls that passed them).
+// - A session past its exp ends the connection at the next ping. The client headers' gates are not checked (gap-fill:
+//   being in a party took /v1 calls that passed them).
 // - A client that breaks the rules loses its own connection, never the process or another party's: sizes are bounded
-//   before a message is read (MESSAGE_MAX), messages by a token bucket, what waits to be sent by BUFFERED_MAX, and
-//   ws itself bounds pings (maxPendingAutoPongs) and fragments.
+//   before a message is read (MESSAGE_MAX), everything it sends by one token bucket (messages, and the pings and pongs
+//   nobody asked for), what waits to be sent by BUFFERED_MAX, and ws itself bounds fragments.
 
 const { WebSocket, WebSocketServer } = require('ws');
 const log = require('../log');
 const { readSession } = require('../middleware/auth');
+const { nowSecFrom } = require('../auth/tokens');
 const { createRateLimiter } = require('../middleware/rateLimit');
 
 const ROOM_PATH = '/v1/party/room';
@@ -30,10 +32,12 @@ const CLOSE = Object.freeze({
 });
 const MESSAGE_MAX = 256;
 const PLANET_RE = /^[a-z0-9_]{1,32}$/;
-// A connection's messages: a burst, then so many a second. The rest are dropped, and logged once a minute.
+// What a connection may send: a burst, then so many a second. The rest is dropped, and logged once a minute; a connection
+// that has had DROPPED_MAX dropped, over its whole life (gap-fill), is closed.
 const BURST = 20;
 const PER_SEC = 10;
 const DROP_LOG_MS = 60 * 1000;
+const DROPPED_MAX = 1000;
 const CONNECTS_PER_MIN = 4;
 const PING_MS = 20 * 1000;
 const MISSED_PONGS = 2;
@@ -44,18 +48,22 @@ const BUFFERED_MAX = 64 * 1024;
 const CLOSE_WAIT_MS = 5000;
 const SHUTDOWN_WAIT_MS = 1000;
 
-// ws closes a connection by itself for a frame it refuses, before anyone here hears of it: 1002 broken, 1007 not UTF-8,
-// 1008 in too many pieces, 1009 over maxPayload. The contract has one code for a message that can't be read.
+// ws calls close() by itself for a frame it refuses: 1002 broken, 1007 not UTF-8, 1008 in too many pieces, 1009 over
+// maxPayload. The contract has one code for what can't be read. It also does when the client's close frame arrives, long
+// before its own 'close' event if the client keeps TCP open: 'closing' says so at once.
 const REFUSED_BY_WS = [1002, 1007, 1008, 1009];
 
 class RoomSocket extends WebSocket {
   close(code, reason) {
-    super.close(REFUSED_BY_WS.includes(code) ? CLOSE.UNREADABLE : code, reason);
+    const wasOpen = this.readyState === WebSocket.OPEN;
+    const said = REFUSED_BY_WS.includes(code) ? CLOSE.UNREADABLE : code;
+    super.close(said, reason);
+    if (wasOpen) this.emit('closing', said);
   }
 }
 
-// A client's message: {t, planet} for an `at` or a `jump`, {t} for a type this brain does not know (ignored: a newer
-// client's), or null when it can't be read. An `at` or a `jump` without a planet's id can't be (gap-fill).
+// A client's message: {t, planet} for an `at` or a `jump`, {t} for one to ignore (a type this brain does not know, or a
+// planet that is no id: a newer client's), or null when it can't be read.
 function readMessage(data, isBinary) {
   if (isBinary) return null;
   let m;
@@ -67,19 +75,21 @@ function readMessage(data, isBinary) {
   if (m === null || typeof m !== 'object' || typeof m.t !== 'string') return null;
   if (m.t !== 'at' && m.t !== 'jump') return { t: m.t };
   const planet = m.t === 'at' ? m.planet : m.to;
-  return typeof planet === 'string' && PLANET_RE.test(planet) ? { t: m.t, planet } : null;
+  return typeof planet === 'string' && PLANET_RE.test(planet) ? { t: m.t, planet } : { t: m.t };
 }
 
 // env: {ENV, SESSION_KEY}. config: () => the remote config view. match: the registry ({partyIdOf, partyMembers}).
 // attach(server) takes the public listener's upgrades; partyChanged goes to the registry's onParty.
 function createPartyRoom({ env, config, match, now = () => Date.now(), logger = log, limiter = createRateLimiter({ now }) }) {
-  // uid -> {uid, party, ws, planet, tokens, countedAt, dropped, toldAt, missed}: the connections that are in a room.
+  // uid -> {uid, party, ws, exp, planet, tokens, countedAt, dropped, toldAt, missed}: the connections that are in a room.
   const conns = new Map();
   let pingTimer = null;
 
-  // noServer with a path: ws answers any other upgrade 400, which the listener would otherwise leave hanging.
+  // noServer with a path: ws answers any other upgrade 400, which the listener would otherwise leave hanging. autoPong
+  // off: pings are answered below, within the client's rate.
   const wss = new WebSocketServer({
     noServer: true, path: ROOM_PATH, WebSocket: RoomSocket, maxPayload: MESSAGE_MAX, closeTimeout: CLOSE_WAIT_MS,
+    autoPong: false,
   });
 
   // The party's own flags count too: parties are off with either (match/registry.js partiesOn()).
@@ -145,7 +155,7 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
     };
     const { session, code } = readSession(req.headers.authorization, { keyHex: env.SESSION_KEY, serverEnv: env.ENV, nowMs: now() });
     if (!session) return refuse(CLOSE.NO_SESSION, code);
-    const { uid } = session;
+    const { uid, exp } = session;
     if (!roomOn()) return refuse(CLOSE.OFF, 'the party room is off', uid);
     if (!limiter.hit('party-room-uid', String(uid), CONNECTS_PER_MIN).ok) return refuse(CLOSE.TOO_MANY, 'too many connects', uid);
     const party = match.partyIdOf(uid);
@@ -154,13 +164,19 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
     const older = conns.get(uid);
     if (older) drop(older, CLOSE.REPLACED, 'a newer connection');
     const conn = {
-      uid, party, ws, planet: '', tokens: BURST, countedAt: now(), dropped: 0, toldAt: -Infinity, missed: 0,
+      uid, party, ws, exp, planet: '', tokens: BURST, countedAt: now(), dropped: 0, toldAt: -Infinity, missed: 0,
     };
     conns.set(uid, conn);
-    ws.on('message', (data, isBinary) => hear(conn, data, isBinary));
-    ws.on('pong', () => { conn.missed = 0; });
-    ws.on('error', (e) => gone(conn, `${CLOSE.UNREADABLE} ${e.message}`));
-    ws.on('close', (c) => gone(conn, `closed ${c}`));
+    // What was on its way when the connection ended here still arrives; nothing of it counts.
+    const whileHere = (fn) => (...args) => { if (conns.get(uid) === conn) fn(...args); };
+    ws.on('message', whileHere((data, isBinary) => hear(conn, data, isBinary)));
+    ws.on('ping', whileHere((data) => { if (withinRate(conn)) ws.pong(data); }));
+    ws.on('pong', whileHere(() => {
+      if (conn.missed > 0) conn.missed = 0;
+      else withinRate(conn);
+    }));
+    // 1005: a close frame that names no code.
+    for (const end of ['closing', 'close']) ws.on(end, (c = 1005) => gone(conn, `closed ${c}`));
     logger.info(`[room] ${party}: ${uid} connected`);
     const members = match.partyMembers(party).map((u) => {
       const c = conns.get(u);
@@ -171,6 +187,7 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
 
   // --- a client's messages -----------------------------------------------------------------------------------------
 
+  // Counts one thing <conn> sent. Whether it is within the rate; if not it is dropped.
   function withinRate(conn) {
     const t = now();
     conn.tokens = Math.min(BURST, conn.tokens + (Math.max(0, t - conn.countedAt) * PER_SEC) / 1000);
@@ -180,17 +197,17 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
       return true;
     }
     conn.dropped++;
-    if (t - conn.toldAt >= DROP_LOG_MS) {
-      logger.warn(`[room] ${conn.party}: ${conn.uid} sends too much; ${conn.dropped} message(s) dropped since the last such line`);
+    if (conn.dropped >= DROPPED_MAX) {
+      drop(conn, CLOSE.TOO_MANY, 'flooding');
+    } else if (t - conn.toldAt >= DROP_LOG_MS) {
+      logger.warn(`[room] ${conn.party}: ${conn.uid} sends too much; ${conn.dropped} dropped so far`);
       conn.toldAt = t;
-      conn.dropped = 0;
     }
     return false;
   }
 
   function hear(conn, data, isBinary) {
-    // What was on its way when the connection was closed from here still arrives.
-    if (conns.get(conn.uid) !== conn || !mayStay(conn) || !withinRate(conn)) return;
+    if (!mayStay(conn) || !withinRate(conn)) return;
     const m = readMessage(data, isBinary);
     if (!m) {
       drop(conn, CLOSE.UNREADABLE, 'unreadable message');
@@ -217,11 +234,16 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
     }
   }
 
-  // Every PING_MS: a flag turned off closes every room, a client that has missed MISSED_PONGS is cut, the rest are
-  // pinged.
+  // Every PING_MS: a flag turned off closes every room, a session that has run out its connection, a client that has
+  // missed MISSED_PONGS is cut, the rest are pinged.
   function ping() {
+    const nowSec = nowSecFrom(now());
     for (const conn of [...conns.values()]) {
       if (!mayStay(conn)) continue;
+      if (nowSec >= conn.exp) {
+        drop(conn, CLOSE.NO_SESSION, 'AUTH_EXPIRED');
+        continue;
+      }
       if (conn.missed >= MISSED_PONGS) {
         cut(conn, 'no pong');
         continue;
@@ -241,6 +263,7 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
   async function shutdown() {
     stop();
     if (conns.size) logger.info(`[room] the brain is stopping: closing ${conns.size} connection(s)`);
+    // First, or each one closed would tell the next that its ship has gone.
     conns.clear();
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, SHUTDOWN_WAIT_MS);
@@ -268,6 +291,6 @@ function createPartyRoom({ env, config, match, now = () => Date.now(), logger = 
 }
 
 module.exports = {
-  createPartyRoom, ROOM_PATH, CLOSE, MESSAGE_MAX, BURST, PER_SEC, DROP_LOG_MS, CONNECTS_PER_MIN, PING_MS, MISSED_PONGS,
-  BUFFERED_MAX,
+  createPartyRoom, ROOM_PATH, CLOSE, MESSAGE_MAX, BURST, PER_SEC, DROP_LOG_MS, DROPPED_MAX, CONNECTS_PER_MIN, PING_MS,
+  MISSED_PONGS, BUFFERED_MAX, CLOSE_WAIT_MS,
 };

@@ -173,12 +173,7 @@ async function main() {
   match.onParty(social.partyChanged);
   social.start();
   const server = await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
-  // RJ 614: the party room, a WebSocket on the same listener, closed as the registry takes members out of their party.
-  const room = createPartyRoom({ env, config, match });
-  match.onParty(room.partyChanged);
-  room.attach(server);
-  room.start();
-  closeRoomOnSignal(room);
+  startPartyRoom(server, { env, config, match });
   // RJ 601: each accolade item's key against the two accolade tables; never throws, and closes nothing (such an item
   // stays locked). Not awaited: the rest of the boot does not wait on it.
   checkCatalogSources(catalog);
@@ -193,12 +188,24 @@ async function main() {
   else log.warn(`[invites] JOIN_URL_BASE is not set for ENV=${env.ENV}: POST /v1/me/invites answers INTERNAL`);
 }
 
-// RJ 614: pm2 stops the brain with SIGINT (a local stack, SIGTERM). The rooms' members hear 1012 first, for at most a
-// second (pm2 allows 5); then the signal is raised again, to end the process as it always has.
-function closeRoomOnSignal(room) {
+// RJ 614: the party room (social/partyRoom.js), a WebSocket on the public listener: closed for whoever the registry takes
+// out of their party, pinging, and closed before the brain stops. deps: createPartyRoom()'s; proc: the process, or a
+// test's.
+function startPartyRoom(server, { proc = process, ...deps }) {
+  const room = createPartyRoom(deps);
+  deps.match.onParty(room.partyChanged);
+  room.attach(server);
+  room.start();
+  closeRoomOnSignal(room, proc);
+  return room;
+}
+
+// pm2 stops the brain with SIGINT (a local stack, SIGTERM). The room's members hear 1012 first, for at most a second (pm2
+// allows 5); then the signal is raised again, to end the process as it always has.
+function closeRoomOnSignal(room, proc = process) {
   for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.once(sig, () => {
-      room.shutdown().catch((e) => log.error('[room] shutdown failed:', e)).finally(() => process.kill(process.pid, sig));
+    proc.once(sig, () => {
+      room.shutdown().catch((e) => log.error('[room] shutdown failed:', e)).finally(() => proc.kill(proc.pid, sig));
     });
   }
 }
@@ -223,4 +230,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { createPublicApp, createInternalApp, closeRoomOnSignal, main };
+module.exports = { createPublicApp, createInternalApp, startPartyRoom, closeRoomOnSignal, main };
