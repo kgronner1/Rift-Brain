@@ -10,8 +10,9 @@
 //   A player is in at most one party. Each member remembers how they came: `friend` (an in-app invite from viaUid),
 //   `link` (viaUid's invite link), or `leader` (the party was made around them); and `call`, the seat the registry
 //   holds for them in the party's lobby ({lobbyId, seat}), if any. RJ 612: and `loadout`, what they wear in the party
-//   view (every slot of the shop's SLOTS; the base look, every slot "", until the registry sets it), and
-//   `loadoutFailed`, whether that came from a read that failed (the registry reads it again at the party's next join).
+//   view (every slot of the shop's SLOTS), and `loadoutKnown`, whether a read or an equip has said so: a new member's is
+//   not known, the base look (every slot ""), and the registry reads it at their join, and at the party's next ones
+//   until it is.
 // - An app, per account: when it last polled GET /v1/me/social, when it last polled with party=1 (capable: an app with
 //   parties, for windowMs), its away mark (POST /v1/party/away, until its next poll), its latest protocol (X-RJ-Wire /
 //   X-RJ-Wire-Fp of a poll or a party call), and the username and guest flag its latest poll read (so a member's entry
@@ -175,7 +176,7 @@ function createParties({ now, windowMs, newId }) {
   // --- membership --------------------------------------------------------------------------------------------------
 
   function newMember(fields) {
-    return { call: null, joinedAt: now(), heardAt: -Infinity, loadout: emptyLoadout(), loadoutFailed: false, ...fields };
+    return { call: null, joinedAt: now(), heardAt: -Infinity, loadout: emptyLoadout(), loadoutKnown: false, ...fields };
   }
 
   // A new party led by <uid> (slot 1). Its name and guest flag are its app's latest poll's, else the ones given. The

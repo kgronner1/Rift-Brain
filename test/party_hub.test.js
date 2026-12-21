@@ -6,7 +6,9 @@
 // call's expires_in counting down outside the hash and made again in place; a party mate's presence and away waking a
 // party poll. RJ 612: each member's `loadout` (read at the join, outside the lock), an equip (noteLoadout) waking every
 // member's held party poll and moving the version but never a poll without party=1, an equip racing the join's read
-// winning, a read that fails (the base look, logged, mended), and the shop closed (every slot "", nothing read).
+// winning, a read that fails (the base look when nothing is known, logged, mended; never a known loadout taken away), a
+// party formed between the join's call and its turn, a joiner whose account is gone, and the shop closed (every slot "",
+// nothing read).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createSocialHub, ONLINE_MS } = require('../src/social/hub');
@@ -281,12 +283,14 @@ test('a party mate\'s presence wakes a party poll: their app going quiet (offlin
 const EMPTY = Object.freeze(emptyLoadout());
 
 // What each account wears, read through the registry's readLoadout; `fail` holds the uids whose next read throws,
-// `stall` the uids whose next read waits for release(uid).
+// `stall` the uids whose next read waits for release(uid); hook(uid), when set, may answer a read with its own promise.
 function fakeWardrobe() {
   const w = {
-    worn: new Map(), fail: new Set(), stall: new Set(), released: new Map(), reads: [],
+    worn: new Map(), fail: new Set(), stall: new Set(), released: new Map(), reads: [], hook: null,
     async read(uid) {
       w.reads.push(uid);
+      const hooked = w.hook && w.hook(uid);
+      if (hooked) return hooked;
       if (w.fail.delete(uid)) throw new Error('the database went away');
       if (w.stall.delete(uid)) {
         const snapshot = { ...EMPTY, ...(w.worn.get(uid) || {}) };
@@ -392,7 +396,10 @@ test('RJ 612: an equip landing while the join\'s read is in flight wins over tha
   assert.deepEqual((await poll(s, third)).party.members[2].loadout, { ...EMPTY, card_frame: 'frame_brass' });
 });
 
-test('RJ 612: a read that fails is the base look, logged; the next equip mends it, and so does the party\'s next join', async () => {
+const sorted = (...uids) => uids.sort((x, y) => x - y);
+const failures = (s) => s.m.logger.lines.filter((l) => l.includes('loadout failed'));
+
+test('RJ 612: a read that fails with nothing known is the base look, logged; the next equip mends it, and so does the party\'s next join, which reads only what is not known', async () => {
   const w = fakeWardrobe();
   const s = makeStack({ readLoadout: w.read });
   const [lead, mem, third, fourth] = [s.pilot(), s.pilot(), s.pilot(), s.pilot()];
@@ -404,24 +411,116 @@ test('RJ 612: a read that fails is the base look, logged; the next equip mends i
   w.fail.add(mem.uid);
   assert.equal((await accept(s, mem, lead)).result, 'ok', 'a failed read refuses nothing');
   assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, EMPTY], [mem.uid, EMPTY]]);
-  const failed = s.m.logger.lines.filter((l) => l.includes('loadout failed'));
-  assert.deepEqual(failed.sort(), [lead.uid, mem.uid].sort((a, b) => a - b).map((u) =>
+  assert.deepEqual(failures(s).sort(), sorted(lead.uid, mem.uid).map((u) =>
     `[party] reading user ${u}'s loadout failed: the database went away; the base look until their next equip or the party's next join`));
 
-  // mem equips: mended. The leader is read again at the next join (third's), as the inviter and as a failed member.
-  assert.equal(s.m.reg.noteLoadout(mem.uid, { ...EMPTY, ship_decor: 'decor_pennant' }), true);
+  // mem equips: known. third's join reads third and the leader, still not known; mem, the inviter, is not read again.
+  const now = { ...EMPTY, ship_decor: 'decor_pennant' };
+  assert.equal(s.m.reg.noteLoadout(mem.uid, now), true);
   w.reads.length = 0;
   assert.equal((await accept(s, third, mem)).result, 'ok');
-  assert.deepEqual(w.reads.sort((a, b) => a - b), [lead.uid, mem.uid, third.uid].sort((a, b) => a - b),
-    'the joiner, the inviter, and the member whose read failed');
+  assert.deepEqual(sorted(...w.reads), sorted(lead.uid, third.uid));
   assert.deepEqual(loadoutsOf(await poll(s, third)), [
-    [lead.uid, { ...EMPTY, menu_background: 'background_nebula' }],
-    [mem.uid, { ...EMPTY, ship_vfx: 'vfx_ion_trail' }],
-    [third.uid, { ...EMPTY, card_frame: 'frame_brass' }],
-  ], 'mem\'s read is the database\'s (the equip above was a stand-in, not written to it)');
+    [lead.uid, { ...EMPTY, menu_background: 'background_nebula' }], [mem.uid, now], [third.uid, { ...EMPTY, card_frame: 'frame_brass' }],
+  ]);
   w.reads.length = 0;
   assert.equal((await accept(s, fourth, third)).result, 'ok');
-  assert.deepEqual(w.reads.sort((a, b) => a - b), [third.uid, fourth.uid].sort((a, b) => a - b), 'nobody failed: no one else');
+  assert.deepEqual(w.reads, [fourth.uid], 'everyone is known: the joiner alone');
+});
+
+test('RJ 612: a read that fails never takes a known loadout away: at another\'s join, at a join sent again, at a second join racing the first, and at the joiner\'s move to another party', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem, third, other, racer] = [s.pilot(), s.pilot(), s.pilot(), s.pilot(), s.pilot()];
+  for (const p of [lead, mem, third, other, racer]) await poll(s, p);
+  const leadWears = { ...EMPTY, menu_star: 'star_blue_giant' };
+  const memWears = { ...EMPTY, ship_vfx: 'vfx_ion_trail' };
+  w.worn.set(lead.uid, leadWears);
+  w.worn.set(mem.uid, memWears);
+  assert.equal((await accept(s, mem, lead)).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, leadWears], [mem.uid, memWears]]);
+
+  w.fail.add(lead.uid);
+  assert.equal((await accept(s, third, lead)).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)).slice(0, 2), [[lead.uid, leadWears], [mem.uid, memWears]], 'at third\'s join');
+  w.fail.add(lead.uid).add(mem.uid);
+  assert.deepEqual([(await accept(s, mem, lead)).result, failures(s).length > 0], ['ok', true]);
+  assert.deepEqual(loadoutsOf(await poll(s, mem)).slice(0, 2), [[lead.uid, leadWears], [mem.uid, memWears]], 'at mem\'s join sent again');
+  assert.match(failures(s).at(-1), /; what they wore stands$/);
+
+  // mem moves to other's party, its read failing: what it wore in the old party goes with it.
+  w.fail.add(mem.uid);
+  assert.equal((await accept(s, mem, other)).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[other.uid, EMPTY], [mem.uid, memWears]], 'moved');
+
+  // Two joins that both read a leader in no party yet: the first's read lands, the second's fails after it.
+  const boss = s.pilot();
+  await poll(s, boss);
+  const calls = [];
+  const [a, b] = [racer, s.pilot()];
+  const real = w.read;
+  w.hook = (uid) => (uid === boss.uid ? new Promise((resolve, reject) => { calls.push({ resolve, reject }); }) : null);
+  const first = accept(s, a, boss);
+  const second = accept(s, b, boss);
+  await tick();
+  assert.equal(calls.length, 2, 'both joins read the leader');
+  calls[0].resolve(leadWears);
+  assert.equal((await first).result, 'ok');
+  calls[1].reject(new Error('too late'));
+  assert.equal((await second).result, 'ok');
+  w.hook = null;
+  assert.equal(real, w.read);
+  assert.deepEqual(loadoutsOf(await poll(s, a))[0], [boss.uid, leadWears], 'the later failure left it');
+});
+
+test('RJ 612: in a full party a loadout not known is mended by a member\'s join sent again, and by a join refused PARTY_FULL', async () => {
+  for (const by of ['member', 'stranger']) {
+    const w = fakeWardrobe();
+    const s = makeStack({ readLoadout: w.read });
+    const [lead, b, c, d, stranger] = [s.pilot(), s.pilot(), s.pilot(), s.pilot(), s.pilot()];
+    for (const p of [lead, b, c, d, stranger]) await poll(s, p);
+    w.worn.set(d.uid, { ship_decor: 'decor_pennant' });
+    for (const p of [b, c]) assert.equal((await accept(s, p, lead)).result, 'ok');
+    w.fail.add(d.uid);
+    assert.equal((await accept(s, d, lead)).result, 'ok');
+    const v = await poll(s, b);
+    assert.deepEqual(v.party.members[3].loadout, EMPTY);
+    const h = await hold(s, b, v.version);
+    const r = await accept(s, by === 'member' ? c : stranger, lead);
+    assert.deepEqual([r.result, r.code], by === 'member' ? ['ok', undefined] : ['error', 'PARTY_FULL']);
+    await tick();
+    assert.equal(h.done, true, `${by}: the held polls wake with it`);
+    assert.deepEqual(h.value.party.members[3].loadout, { ...EMPTY, ship_decor: 'decor_pennant' }, by);
+    assert.equal(h.value.party.members.length, 4);
+  }
+});
+
+test('RJ 612: a party that could not form when the join came, but can under the lock (the inviter\'s first party=1 poll between), still has everyone\'s loadout', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem] = [s.pilot(), s.pilot()];
+  w.worn.set(lead.uid, { menu_star: 'star_eureka' });
+  w.worn.set(mem.uid, { ship_decor: 'decor_pennant' });
+  await poll(s, mem);
+  const joining = accept(s, mem, lead);
+  await poll(s, lead);
+  assert.deepEqual(await joining, { result: 'ok', party: s.m.reg.parties.of(lead.uid).id, joined: true });
+  assert.deepEqual(loadoutsOf(await poll(s, mem)),
+    [[lead.uid, { ...EMPTY, menu_star: 'star_eureka' }], [mem.uid, { ...EMPTY, ship_decor: 'decor_pennant' }]]);
+});
+
+test('RJ 612: a joiner whose loadout read finds no such account is refused AUTH_INVALID, nothing changed; an inviter\'s is not the joiner\'s refusal', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem] = [s.pilot(), s.pilot()];
+  await poll(s, lead);
+  w.hook = (uid) => (uid === mem.uid ? Promise.resolve(null) : null);
+  const r = await accept(s, mem, lead);
+  assert.deepEqual([r.result, r.code], ['error', 'AUTH_INVALID']);
+  assert.deepEqual([s.m.reg.parties.size, s.m.reg.parties.apps.has(mem.uid)], [0, false]);
+  w.hook = (uid) => (uid === lead.uid ? Promise.resolve(null) : null);
+  assert.equal((await accept(s, mem, lead)).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, EMPTY], [mem.uid, EMPTY]]);
 });
 
 test('RJ 612: the shop closed (the catalog failed its check) -- every member reads every slot "", and nothing is read', async () => {

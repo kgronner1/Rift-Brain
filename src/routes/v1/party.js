@@ -28,8 +28,10 @@
 //   members; PARTY_OTHER_VERSION against the party's protocol (its message, action and details.update say who must
 //   update); PARTY_MATCH_FULL ("<LEADER>'s match is full. Try again when a seat opens.") while the party is in a lobby
 //   with no free seat for the caller. Joining a party you are already in answers it again. RJ 612: before its lock the
-//   registry reads the loadouts of the caller, the inviter and any member whose last read failed (storage/shop.js
-//   partyLoadout), so {party} carries what each member wears; a read that fails refuses nothing (the base look, logged).
+//   registry reads the caller's loadout, and the inviter's and their party's members' where not known (storage/shop.js
+//   partyLoadout), so {party} carries what each member wears; a read that fails refuses nothing (logged). AUTH_INVALID
+//   when the caller's finds no such account: deleted since the account check above (not while the shop is closed: no
+//   read).
 // - A join that put the caller in a party reads it all again against the members as they are now, as join_user's
 //   recheck does (routes/v1/match.js): a block or unfriend that landed between the first read and the join, or a
 //   member who joined meanwhile with a block against the caller, takes the caller out again (LEAVE's path) and refuses

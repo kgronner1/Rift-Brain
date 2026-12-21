@@ -125,7 +125,11 @@ async function start(t, { flags = {} } = {}) {
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-  t.after(() => server.close());
+  // A poll still held when a test fails would keep the server (and the whole file) open.
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
   const base = `http://127.0.0.1:${server.address().port}`;
   const session = (uid) => signSession({ uid, env: 'dev', nowSec: Math.floor(m.clock.t / 1000), keyHex: SESSION_KEY }).token;
   const call = async (method, path, { uid = 7, body, hdr = {} } = {}) => {
@@ -228,7 +232,7 @@ test('party/join {friend}: {party} as the view shows it; 7 leads, the invite is 
   assert.deepEqual(poll8.party, d.party, 'the long-poll\'s party is the same');
 });
 
-test('RJ 612: every member\'s entry carries `loadout`, every slot of SLOTS, read at the join -- the leader\'s at the party\'s making, its menu slots too; a later join reads only the joiner and the inviter', async (t) => {
+test('RJ 612: every member\'s entry carries `loadout`, every slot of SLOTS, read at the join -- the leader\'s at the party\'s making, its menu slots too; a later join reads only what is not known', async (t) => {
   const s = await start(t);
   s.shop.worn.set(7, { menu_star: 'star_blue_giant', menu_background: 'background_nebula', ship_decor: 'decor_pennant' });
   s.shop.worn.set(8, { ship_vfx: 'vfx_ion_trail', card_frame: 'frame_brass' });
@@ -248,7 +252,28 @@ test('RJ 612: every member\'s entry carries `loadout`, every slot of SLOTS, read
   const id = await s.mint(8);
   const third = ok(await s.join(9, { invite: id }));
   assert.deepEqual(third.party.members.map((x) => [x.user_id, x.loadout]), [[7, lead], [8, vega], [9, EMPTY]]);
-  assert.deepEqual(s.shop.reads.sort((a, b) => a - b), [8, 9]);
+  assert.deepEqual(s.shop.reads, [9], 'the joiner alone: the inviter is known');
+});
+
+test('RJ 612: an account deleted while its join reads its loadout: AUTH_INVALID, and no party is made', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  const real = s.shop.getLoadout;
+  let release = null;
+  s.shop.getLoadout = async (uid) => {
+    if (uid === 8) await new Promise((resolve) => { release = resolve; });
+    return real(uid);
+  };
+  const joining = s.join(8, { invite: id });
+  for (let i = 0; i < 200 && !release; i++) await tick();
+  assert.ok(release, 'the join is reading 8\'s loadout');
+  ok(await s.call('DELETE', '/v1/me', { uid: 8, body: { password: 'x' } }));
+  release();
+  const r = await joining;
+  assertError(r, 'AUTH_INVALID');
+  assert.equal(s.reg.parties.size, 0);
+  assert.equal(ok(await s.poll(7)).party, null);
 });
 
 test('RJ 612: an equip over PUT /v1/me/loadout wakes the other members\' held polls with it and moves the version; a refused equip, a poll without party=1 and a player in no party are untouched', async (t) => {

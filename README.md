@@ -369,7 +369,8 @@ Kyler co-owns it. The brain holds what an account owns and has equipped; the cli
 - **`PUT /v1/me/loadout`** 🔒 `{slot, item_id}`, `""` clears: `{loadout}`; `VALIDATION` with `details.reason`
   `unknown_slot`, `bad_request`, `unknown_item`, `wrong_slot` or `not_owned`; 600 an hour per account. An equip that
   succeeds is also what the caller wears in their party's view (RJ 612, "Parties (RJ 604)": `loadout`), and wakes every
-  member's held poll.
+  member's held poll. Two equips of one account queue on its `users` row (`FOR UPDATE`), so the later answer always holds
+  both.
 - **`GET /v1/users/:id/loadout`** (public) and **`GET /internal/v1/users/:id/loadout`** (the lobby key): `{user_id,
   loadout}`, every slot a key, the item id or `""`. A loadout is validated as it is read: an item the catalog no longer
   holds, or holds in another category, reads `""`. The public read answers `VALIDATION` (404, `unknown_user`) for no
@@ -400,7 +401,7 @@ Kyler co-owns it. The brain holds what an account owns and has equipped; the cli
 checks in order, the limits, the codes' details, the closed shop, `unlocked_items` and the private-lobby guard; stand-in
 stores, no database) and `test/shop.db.test.js` with `RJ_TEST_DB`: 0013, the catalog's keys against the columns, each
 purchase branch and what it writes, the races held open (one item bought five and twenty times at once, two items with
-the balance for one, a purchase and a credit, a delete during a purchase and an equip), the unlocks by every path, the
+the balance for one, a purchase and a credit, a delete during a purchase and an equip, two equips of one account), the unlocks by every path, the
 loadout, the read, and every balance against its ledger. `test/payload.db.test.js` holds the legacy sync's rule;
 `test/account_delete.db.test.js`, `test/guests.db.test.js` and `ops/db/test/scrub_snapshot.sh` hold the three tables;
 `test/shop.db.test.js` also holds a carry landing after purchases (nothing given back, in a batch measured at its
@@ -1041,12 +1042,14 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   slot of the shop's `SLOTS`, the item id or `""`, validated as it is read. The client draws every member's ship slots
   and card frame, and only the leader's menu slots. Kept on the party's member in memory (the view is built from memory
   on every wake), read when they join (`storage/shop.js` `partyLoadout()`, through the registry's `readLoadout`):
-  party/join reads the joiner, the inviter (so a party it makes has its leader's) and any member whose last read failed,
-  before the registry's lock, so the join's answer already carries them. Each `PUT /v1/me/loadout` that succeeds
+  party/join reads the joiner's, and the inviter's (so a party it makes has its leader's) and any member's that is not
+  known yet, before the registry's lock, so the join's answer already carries them. Each `PUT /v1/me/loadout` that succeeds
   replaces the caller's (`registry.noteLoadout()`, from the answer's `loadout`), which is in the version's hash, so every
   member's held poll wakes; an equip landing while a read of that account is in flight wins over the read. A read that
-  fails is every slot `""`, logged, until the member's next equip or the party's next join. The shop closed: every
-  member's loadout is every slot `""`, and nothing is read. An older brain sends no `loadout` (the client reads it as
+  fails is logged and never replaces a known loadout; with none known the member reads every slot `""` until their next
+  equip or the party's next join (a member's sent again, or a refused one, included). A joiner whose read finds no such
+  account (deleted meanwhile) is refused `AUTH_INVALID`. The shop closed: every member's loadout is every slot `""`, and
+  nothing is read. An older brain sends no `loadout` (the client reads it as
   every slot `""`).
 - **Config:** `flags.parties` (default true) in both sources. Off (or `flags.friends` off): party/join answers
   `{party: null}`, join_party, kick and return `VALIDATION`, no seat is held and no member counted, and the next sweep
@@ -1057,16 +1060,17 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   joiner must update). Logs: `[party] <id> made`, `joined, slot`, `called to lobby`, `took their seat in lobby`,
   `'s seat in lobby ... kept`, `away`, `left (<why>)`, `the lead passed to`, `returned from lobby`, `ended: <why>`,
   `<uid>'s loadout changed` (RJ 612: a member's equip that changed it); at error level `[party] reading user <id>'s
-  loadout failed: <message>; the base look until their next equip or the party's next join`.
+  loadout failed: <message>; the base look until their next equip or the party's next join`, or `...; what they wore
+  stands`.
 
 **Tests.** `test/party_registry.test.js` (the registry on a fake clock: joining, together or not at all, versions, held
 seats and their renewal, Quickplay's count, the leader's joins, PARTY_AWAY, own moves, kept seats against `player-left`
 and a stranger's Quickplay, the away kick, KICK, the new leader, return, INVITE ONLY, blocks, unfriending, party_exit,
 the flags, the hook, the guest cull, `join_user` beside it), `test/party_hub.test.js` (the view's JSON, party_exit, a
 poll without `party=1` unchanged, waking non-friend members, `expires_in` outside the hash; RJ 612: each member's
-`loadout`, an equip waking every member's held poll, an equip racing the join's read, a failed read and its mend, the
-shop closed), `test/party_http.test.js` (every route over HTTP, PARTY_OTHER_VERSION's details, PARTY_MATCH_FULL keeping
+`loadout`, an equip waking every member's held poll, an equip racing the join's read, a failed read, its mend and never
+taking a known loadout away, a joiner whose account is gone, the shop closed), `test/party_http.test.js` (every route over HTTP, PARTY_OTHER_VERSION's details, PARTY_MATCH_FULL keeping
 the invite, PARTY_AWAY, the guest's poll, join_party, blocks, unfriending, an account's delete; RJ 612: the loadouts read
-at the join, an equip over `PUT /v1/me/loadout` waking the other members), `test/party_config.test.js`,
+at the join, an equip over `PUT /v1/me/loadout` waking the other members, an account deleted during its join), `test/party_config.test.js`,
 `test/contract.test.js`, and `test/parties.db.test.js` (end to end over the real stores, with `RJ_TEST_DB`; RJ 612:
 each member's `loadout` against `GET /v1/users/:id/loadout`, an equip and a clear waking a mate's held poll).
