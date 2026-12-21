@@ -443,7 +443,13 @@ again on every join, so a deploy needs no brain restart:
 
 **Routing** a client on `(X-RJ-Wire, X-RJ-Wire-Fp)`: below `gates.min_wire`, or any entry of that wire `retired` ->
 `UPDATE_REQUIRED` (scope multiplayer); an `active` entry for exactly that pair -> play, in lobbies of that pair only;
-anything else -> `SERVER_BEHIND`. A private code whose lobby runs another pair -> `LOBBY_WRONG_VERSION`.
+anything else -> `SERVER_BEHIND`. A friend's lobby that runs another pair -> `LOBBY_WRONG_VERSION`.
+
+**Lobby codes are retired (RJ 605).** A private lobby is reached by `join_user`: a friend, or an invite link. It keeps a
+four-letter code as an internal key (`--private_code=`, the heartbeat's `private_code`, and the join reply's, since the
+contract removes no field); nothing finds a lobby by it and no client shows it. A build old enough to still send
+`join_private` is told `UPDATE_REQUIRED`, "Lobby codes are gone. Update Rift Jumpers to join your friends.", with its
+Update button; every other mode answers it as before.
 
 **A lobby** is spawned on the first port of `GAME_PORTS` that no lobby holds and that passes a UDP bind test, as
 `<binary> --port=<p> --lobby_id=<id> --net_env=<ENV> --brain_url=http://127.0.0.1:<INTERNAL_PORT> [--private_code=<c>]`,
@@ -489,10 +495,10 @@ sends the field, and refuses a mid-match handshake (`MATCH_IN_PROGRESS`), so it 
   `admits_spectators: true` (an adopted lobby's too, from its first heartbeat). Never `BOOTING`. Absent means false; a
   value that is not a boolean is `VALIDATION`, as any bad heartbeat field is. The brain logs
   `[match] lobby <id> admits spectators` when a lobby starts saying it (and `no longer admits` if it stops).
-- **`join_private`, `join_user`, followers and the lobby wait** take a seat in a seatable lobby with room, as they do in
-  `PREGAME` (a direct join while nobody waits ahead and not in a restart's first 30 s). `LOBBY_FULL` is still only a
-  full `PREGAME`'s answer: a full running lobby is waited on, and a seat that opens there mid-match goes to the next in
-  line. A heartbeat or `player-left` from any seatable lobby drains the queue (the sweep does every second anyway). A
+- **`join_user`, followers and the lobby wait** take a seat in a seatable lobby with room, as they do in
+  `PREGAME` (a direct join while nobody waits ahead and not in a restart's first 30 s). An invite is never told
+  `LOBBY_FULL`: a full lobby, running or not, is waited on, and a seat that opens there (mid-match too) goes to the next
+  in line. A heartbeat or `player-left` from any seatable lobby drains the queue (the sweep does every second anyway). A
   lobby that does not admit spectators is waited on until its next `PREGAME`, exactly as before.
 - **Quickplay** takes the fullest public `PREGAME` lobby with room for the player and their followers; else the fullest
   seatable `POSTGAME` one (it plays sooner); else the fullest seatable `INGAME` one; else it queues and spawns, counting
@@ -549,8 +555,9 @@ Wolves at Bay read them, as Ace reads `mp_num_kills_alltime`).
 
 **Invite links** add a fourth mode, `join_user`, and a second ticket kind, `follow`: see "Invite links (RJ 458)".
 
-**Tests.** `test/manifest.test.js`, `test/match_registry.test.js`, `test/match_http.test.js` (every
-`/v1/match/join` outcome), `test/spectate_registry.test.js` (RJ 539: the `admits_spectators` gate, mid-match seats for
+**Tests.** `test/manifest.test.js`, `test/match_registry.test.js`, `test/match_http.test.js`
+(`/v1/match/join`'s outcomes; `join_user`'s are in `test/invites_http.test.js` and `test/friends_http.test.js`),
+`test/spectate_registry.test.js` (RJ 539: the `admits_spectators` gate, mid-match seats for
 each kind of join, quickplay's order), `test/internal_http.test.js` (the lobby key, adoption after a restart, the seat
 checks, RJ 585's mode reaching storage and a private lobby's results ignored)
 `test/match_host.test.js` (a real spawn and UDP test), `test/crash_loop.test.js` (the breaker) and
@@ -828,10 +835,9 @@ contract is Wobble Planet `specs/invite-links.md`, section 2 (additive to spec s
   `VALIDATION` (flag off, no `invite` string); `AUTH_INVALID`; `INVITE_INVALID` (unknown, expired, malformed);
   `VALIDATION` "That's your own invite."; then where the inviter is. A seat in a lobby of another `(wire, fp)`:
   `LOBBY_WRONG_VERSION`. A seat in a seatable lobby of the caller's (`PREGAME`, or mid-match on a server that admits
-  spectators: "Spectating (RJ 539)" under Matchmaking) with room: ok, as `join_private`. Not seatable, or full:
-  `queued`, kind `lobby` (which for an invite also waits through a full `PREGAME`, where a code join is told
-  `LOBBY_FULL`). No seat: `queued`, kind **`follow`**, message `Waiting for <name> to start a match...`,
-  `expires_in_sec` the window left (600 s; a poll does not extend it). "Holds a seat" is the inviter's reservation if
+  spectators: "Spectating (RJ 539)" under Matchmaking) with room: ok. Not seatable, or full: `queued`,
+  kind `lobby` (which waits through a full `PREGAME` too). No seat: `queued`, kind **`follow`**, message
+  `Waiting for <name> to start a match...`, `expires_in_sec` the window left (600 s; a poll does not extend it). "Holds a seat" is the inviter's reservation if
   they hold one, else a seat they took.
 - **A follow** is polled at `GET /v1/queue/:ticket` and cancelled with `DELETE`, like any lobby ticket, but dropped
   only after a whole window unpolled, not 60 s: a phone stops polling in the background, and a friend who goes to
@@ -845,7 +851,7 @@ contract is Wobble Planet `specs/invite-links.md`, section 2 (additive to spec s
   invite whose lobby ends: `LOBBY_NOT_FOUND` "That match has ended...". Follow tickets live in memory and do not count
   against `server.lobby_queue_max`; a brain restart drops them (`QUEUE_TICKET_INVALID`).
 - **Quickplay with followers:** a player with live followers on their protocol is placed only in a public lobby with
-  room for 1 + followers (at most a whole lobby), and the spawn counts them. `create_private` and `join_private` take
+  room for 1 + followers (at most a whole lobby), and the spawn counts them. `create_private` and `join_user` take
   the followers in as above when the inviter's seat comes.
 - **Codes** (additive): `INVITE_INVALID` (404) and `FOLLOW_TIMEOUT` (410), both retry never, scope request, action
   dismiss. **Config:** `flags.invites` (default true) in both sources; publish it only after Wobble Planet's half has
@@ -930,7 +936,7 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
   (`seatLobbies()`). **INVITE ONLY:** `join_user {friend}` into a private
   `invite_only` lobby is `LOBBY_INVITE_ONLY` unless someone seated there invited the joiner (`invitedBy`, read off the
   hub as they join and kept on the ticket); a follow or a lobby wait about to seat them there fails the same way. A
-  link, a code and Quickplay are never refused by it. `[match] lobby <id> plays <mode> <arena>` and
+  link and Quickplay are never refused by it. `[match] lobby <id> plays <mode> <arena>` and
   `[match] lobby <id> join policy <was> -> <now>` log each change.
 - **An account's delete and the guest cull** take every row naming it in any user column (`USER_TABLES` lists each
   table with its user columns; the foreign keys cascade too), and tell the hub, which drops its invites and wakes the
@@ -1006,9 +1012,8 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   `join_party`.
 - **The leader's other joins:** `PARTY_AWAY` (409, "Can't start or join a match with party members away.") while a
   member is away, before anything changes; then only into a lobby with a free seat for each member: Quickplay counts
-  every member (a public lobby only with room for all, else a spawn for that many), `join_private` / `join_user` /
-  a follow that resolves are `LOBBY_FULL` "That lobby doesn't have room for your party."; a new lobby of their own
-  always fits. A member's own join (any mode but `join_party`) leaves the party first.
+  every member (a public lobby only with room for all, else a spawn for that many), `join_user` and a follow that
+  resolves are `LOBBY_FULL` "That lobby doesn't have room for your party."; a new lobby of their own always fits. A member's own join (any mode but `join_party`) leaves the party first.
 - **Kept seats:** a member's seat in the party's lobby that goes (`player-left`, or a heartbeat no longer listing it)
   is kept for them as a held seat under a new seat id until they take it back, leave or are kicked. A leader's lapsed
   reservation is not kept. A member who cannot be given a seat there at all (their reservation lapsed unused and the
