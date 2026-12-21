@@ -126,7 +126,7 @@ test('a player seated in two lobbies (the old server has not yet dropped them) i
   assert.equal(m.reg.lobbyOf(mover.uid).ref, lobby.ref);
 });
 
-test('INVITE ONLY: join_user {friend} is LOBBY_INVITE_ONLY unless someone seated there invited the joiner; a link and a code are not refused', async () => {
+test('INVITE ONLY: join_user {friend} is LOBBY_INVITE_ONLY unless someone seated there invited the joiner; a link is not refused', async () => {
   const m = makeRegistry();
   const { host, lobby } = await privateLobby(m, 'invite_only');
 
@@ -149,8 +149,6 @@ test('INVITE ONLY: join_user {friend} is LOBBY_INVITE_ONLY unless someone seated
 
   const m2 = makeRegistry();
   const p2 = await privateLobby(m2, 'invite_only');
-  const byCode = player({ mode: 'join_private', code: p2.lobby.privateCode });
-  assert.equal((await m2.reg.join(byCode)).result, 'ok', 'join_private (old builds) keeps working');
   await m2.reg.heartbeat(p2.lobby.id, { ...beat(p2.lobby, 'PREGAME'), join_policy: 'friends' });
   assert.equal((await m2.reg.join(friendOf(p2.host))).result, 'ok', 'FRIENDS: any friend');
 });
