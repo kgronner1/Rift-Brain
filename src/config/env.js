@@ -173,6 +173,9 @@ function loadEnv(raw = process.env) {
   const joinPageOrigins = readJoinPageOrigins(raw, joinUrlBase, problems);
   // RJ 458: how long a follow ticket waits for its inviter to take a seat. A local stack sets it short.
   const followWindowSec = readSeconds(raw, 'FOLLOW_WINDOW_SEC', 600, 1, problems);
+  // RJ 614: write log.debug()'s lines too.
+  const logDebug = isBlank(raw.LOG_DEBUG) ? '0' : String(raw.LOG_DEBUG).trim();
+  if (!['0', '1'].includes(logDebug)) problems.push(`LOG_DEBUG must be 0 or 1, got "${raw.LOG_DEBUG}"`);
 
   if (problems.length) throw new EnvError(problems);
 
@@ -204,6 +207,7 @@ function loadEnv(raw = process.env) {
     // RJ 458: the origins whose pages may read GET /v1/invites/:id (CORS), exactly as a browser sends Origin.
     JOIN_PAGE_ORIGINS: Object.freeze(joinPageOrigins),
     FOLLOW_WINDOW_SEC: followWindowSec,
+    LOG_DEBUG: logDebug === '1',
   });
 }
 

@@ -65,6 +65,7 @@ src/guests/cull.js      the hourly cull of idle guest accounts (RJ 493)
 src/invites/sweep.js    the hourly sweep of expired invites (RJ 458); src/storage/invites.js is the table
 src/social/hub.js       friends' long-poll, presence and in-app invites, in process memory (RJ 496);
                         src/storage/friends.js is the friendships and user_blocks tables
+src/social/partyRoom.js the party room (RJ 614): the WebSocket that relays members' main menu jumps to each other
 web/join/               the invite link site (RJ 458): its values, page, fonts and build; ops/join/publish.sh
                         publishes it to join.riftjumpers.space (infra/README.md, "The invite link site (RJ 458)")
 src/admission/          the admission queue in front of sign-in (RJ 468, spec M6), in process memory
@@ -1074,3 +1075,60 @@ the invite, PARTY_AWAY, the guest's poll, join_party, blocks, unfriending, an ac
 at the join, an equip over `PUT /v1/me/loadout` waking the other members, an account deleted during its join), `test/party_config.test.js`,
 `test/contract.test.js`, and `test/parties.db.test.js` (end to end over the real stores, with `RJ_TEST_DB`; RJ 612:
 each member's `loadout` against `GET /v1/users/:id/loadout`, an equip and a clear waking a mate's held poll).
+
+## The party room (RJ 614)
+
+`GET /v1/party/room`, upgraded to a WebSocket (`src/social/partyRoom.js`, with the `ws` package): a party's members see
+each other's ships jump around the main menu. A member's client holds one connection while it is on the main menu in a
+party; the brain tells it which menu planet every member's ship is at, then relays each jump as it is made. It rules
+nothing: who is in the party is the registry's (above) and reaches the client in the long-poll's `party`, a planet's id
+is any `[a-z0-9_]{1,32}`, and no message reads or writes the database. Choices the contract leaves open are marked
+`(gap-fill)` in the code.
+
+- **Connecting:** the session token in `Authorization: Bearer`, checked once, as the connection opens. The handshake is
+  always completed; a refusal then closes with a code, since Godot's client cannot read an HTTP refusal. Checked in
+  order: the session, the flags, the connects a minute, the party. The `X-RJ-*` headers are not read.
+- **Messages:** JSON objects in text frames, `t` the type; a type or a field not known is ignored.
+
+  | from | message | |
+  |---|---|---|
+  | client | `{"t":"at","planet":"<id>"}` | my ship is at this planet (once on connecting, and when placed without a jump) |
+  | client | `{"t":"jump","to":"<id>"}` | my ship jumps there now |
+  | brain | `{"t":"room","members":[{"user_id":7,"planet":"<id>"}]}` | first, once: every member by slot, the client's own (`""`) included |
+  | brain | `{"t":"at","user_id":7,"planet":"<id>"}` | another member's ship was placed; `""`: it is off the menu, their connection is over |
+  | brain | `{"t":"jump","user_id":7,"from":"<id>","to":"<id>"}` | another member's ship jumps; `from` `""` when they had said nothing yet |
+
+  A `planet` of `""` is "not on the menu": not connected, or connected and nothing said yet. It lives on the connection,
+  so a member who connects again starts from `""`. Nobody hears their own messages.
+- **Closing:**
+
+  | code | |
+  |---|---|
+  | 4400 | a message that can't be read (no JSON object with a string `t`, an `at` or a `jump` without a planet's id, a binary frame, text not UTF-8) or over 256 bytes |
+  | 4401 | no session, or a bad or expired one (the reason says `AUTH_REQUIRED` or `AUTH_EXPIRED`) |
+  | 4403 | not in a party, or out of the one the connection was opened in: LEAVE (signing out sends it), KICK, the away kick, a block, the party's end, an account's delete, joining another party |
+  | 4404 | `flags.party_room`, `flags.parties` or `flags.friends` is off; an open connection closes within 20 s of the brain reading it |
+  | 4409 | the account opened a newer connection (the newest wins) |
+  | 4429 | over 4 connects a minute by one account; the connection it has stays |
+  | 1012 | the brain is stopping (SIGINT or SIGTERM: it says so, for at most a second, then ends as before) |
+
+  A Caddy reload closes every connection through it with 1001, and a client gone without a goodbye reads 1006.
+- **Limits:** a burst of 20 messages, then 10 a second, per connection (the rest dropped, and logged once a minute); a
+  ping every 20 s, and a connection that misses two pongs is cut, as is one that lets 64 KB wait to be read. Any other
+  upgrade on the listener is refused with 400.
+- **Config:** `flags.party_room` (default true) in both sources; publish it only after Wobble Planet's half has merged,
+  since `publish.sh` runs the client's parser.
+- **Logs:** `[room] <party>: <uid> connected`, `gone (<why>)`, `sends too much; <n> message(s) dropped ...`;
+  `[room] <uid or -> refused (<code> <why>)`; `[room] the brain is stopping: closing <n> connection(s)`. With
+  `LOG_DEBUG=1` in `.env`, each `[room] <party>: <uid> jumps <from> -> <to>` too (`log.debug()`).
+- **By hand**, from this directory, with the session token of an account in a party (it says where its ship is, then
+  prints what it hears):
+
+  ```
+  node -e 'const W=require("ws"); const w=new W("ws://127.0.0.1:3001/v1/party/room",{headers:{Authorization:"Bearer "+process.argv[1]}}); w.on("open",()=>w.send(JSON.stringify({t:"at",planet:"options"}))); w.on("message",(m)=>console.log(String(m))); w.on("close",(c,r)=>console.log(c,String(r)))' "$TOKEN"
+  ```
+
+**Tests.** `test/party_room.test.js` (a real listener and real `ws` clients: every message and close code, members taken
+out every way, a jump arriving once its member is out, two parties, reconnects, messages broken, too big and too many,
+missed pongs, the brain's stop), `test/party_config.test.js` (the flag). Checked by hand (2026-12-20) through the box's
+site file in caddy 2.11, held for 65 s, and with Godot 4.6's `WebSocketPeer`.

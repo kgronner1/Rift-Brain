@@ -1608,6 +1608,18 @@ function createMatchRegistry({
     return party ? [...party.members.keys()] : null;
   }
 
+  // RJ 614, for the party room (social/partyRoom.js): the id of the party user <uid> is in, or null; and the uids of
+  // party <id>'s members by slot, none once it has ended.
+  function partyIdOf(uid) {
+    const party = parties.of(uid);
+    return party ? party.id : null;
+  }
+
+  function partyMembers(id) {
+    const party = parties.parties.get(id);
+    return party ? parties.bySlot(party).map((m) => m.uid) : [];
+  }
+
   // GET /v1/queue/:ticket for a lobby ticket. Returns null when the ticket is not a lobby ticket this registry
   // knows (so another kind, M6's admission, can answer), else as join().
   function poll(ticketId, install) {
@@ -1945,6 +1957,8 @@ function createMatchRegistry({
     partyOf,
     partyExitOf,
     partyMates,
+    partyIdOf,
+    partyMembers,
     // fn(uids): the players whose party view changed (RJ 604), after the change, as onPresence.
     onParty(fn) { partyListeners.push(fn); },
     inGrace,

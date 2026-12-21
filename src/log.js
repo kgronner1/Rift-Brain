@@ -44,6 +44,9 @@ function format(args) {
   return args.map((a) => (typeof a === 'string' ? redactString(a) : util.inspect(redact(a), { depth: MAX_DEPTH, breakLength: Infinity }))).join(' ');
 }
 
+// RJ 614: debug lines (each menu jump in a party room) are written only when the .env says LOG_DEBUG=1.
+let debugOn = false;
+
 const sink = {
   info: (line) => console.log(line),
   warn: (line) => console.warn(line),
@@ -51,6 +54,8 @@ const sink = {
 };
 
 module.exports = {
+  setDebug(on) { debugOn = on === true; },
+  debug: (...args) => { if (debugOn) sink.info(format(args)); },
   info: (...args) => sink.info(format(args)),
   warn: (...args) => sink.warn(format(args)),
   error: (...args) => sink.error(format(args)),

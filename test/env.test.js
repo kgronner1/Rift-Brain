@@ -109,3 +109,9 @@ test('SERVER_LOGS_DIR: off discards, a relative path is refused, the legacy brai
   assert.ok(problems({ ...base, SERVER_LOGS_DIR: 'logs' }).some((p) => p.includes('SERVER_LOGS_DIR must be an absolute path')));
   assert.equal(loadEnv({ ...MYSQL }).SERVER_LOGS_DIR, null);
 });
+
+test('LOG_DEBUG (RJ 614): off unless 1; anything but 0 or 1 is refused', () => {
+  const on = (LOG_DEBUG) => loadEnv({ ...MYSQL, LOG_DEBUG }).LOG_DEBUG;
+  assert.deepEqual([undefined, '', '0', '1'].map(on), [false, false, false, true]);
+  assert.deepEqual(problems({ ...MYSQL, LOG_DEBUG: 'yes' }), ['LOG_DEBUG must be 0 or 1, got "yes"']);
+});

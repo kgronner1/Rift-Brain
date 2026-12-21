@@ -29,8 +29,11 @@ const ACTION_KINDS = ['dismiss', 'retry', 'open_url', 'open_store', 'login'];
 // false the brain answers party/join {party: null} (the client follows as before) and join_party, kick and return
 // VALIDATION, holds no seat for anyone, and ends every party at its next sweep. Parties also need friends (the
 // long-poll): friends off is parties off.
+// party_room (RJ 614): a party's members see each other's ships on the main menu (GET /v1/party/room) when true; when
+// false the brain closes every room connection 4404 and clients draw no other member's ship. It needs parties (and
+// friends) too.
 const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites',
-  'friends', 'parties'];
+  'friends', 'parties', 'party_room'];
 // server.rate_limits: every key is per minute unless its name says otherwise; [lo, hi] for each.
 const RATE_LIMITS = Object.freeze({
   login_per_min_ip: [1, 100000],
