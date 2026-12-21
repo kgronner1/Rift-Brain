@@ -109,6 +109,15 @@
 //   party is still in that one.
 // - flags.parties (or flags.friends) off: no held seats, no party room, no PARTY_AWAY, and the sweep ends every party
 //   (with no party_exit).
+// - Loadouts (RJ 612; specs/friends.md 2.9's `loadout`): each member's whole loadout is on their member (parties.js) and
+//   in partyShared(), so it is in every member's view and in the party's sig: a change wakes every member's held poll.
+//   Gap-fill (2026-12-20): kept in memory, not read per poll -- the hub builds a view from memory on every wake (a
+//   presence, an away) and a member may poll 360 times an hour. Read when a member enters a party: joinParty() reads the
+//   joiner, the inviter (so the leader of a party the join makes) and every member whose last read failed, through
+//   readLoadout, outside the lock, before the join's answer. Replaced by each equip (noteLoadout(): PUT /v1/me/loadout's
+//   ok answer), and an equip landing while a read of that account is in flight wins over the read (readLoadouts()). A
+//   read that fails is the base look (every slot ""), logged, until their next equip or the party's next join. The shop
+//   closed: readLoadout answers every slot "" without a read (storage/shop.js partyLoadout), and no equip lands.
 //
 // - Routing: a client on (wire, fp) plays only in (wire, fp) lobbies; manifest.js says which pairs are deployed.
 // - A join token reserves a seat for its 60 s; capacity is seated humans (players and spectators) + reservations + bots
@@ -131,6 +140,7 @@ const { routeProtocol, FP_RE } = require('./manifest');
 const { serverArgs, childEnv } = require('./host');
 const { createParties, MAX_MEMBERS } = require('./parties');
 const { PARTY_AWAY_KICK_SEC } = require('../config/remoteSchema');
+const { SLOTS, ITEM_ID_RE, emptyLoadout } = require('../contract/shop');
 
 const MAX_PLAYERS = 4;
 const BOOT_GRACE_MS = 30 * 1000;
@@ -215,15 +225,27 @@ function joinPolicyOf(v) {
   return JOIN_POLICIES.includes(v) ? v : 'invite_only';
 }
 
+// RJ 612: a loadout as the party view shows it: every slot of SLOTS, an item id or "" (anything else, or none, "").
+function wornOf(l) {
+  const out = emptyLoadout();
+  if (l && typeof l === 'object') {
+    for (const s of SLOTS) if (typeof l[s] === 'string' && ITEM_ID_RE.test(l[s])) out[s] = l[s];
+  }
+  return Object.freeze(out);
+}
+
 // A lobby's opaque name in a friend's view: equal for the same lobby, says nothing of its id.
 function lobbyRef(id) {
   return crypto.createHash('sha256').update(`lobby:${id}`).digest('base64url').slice(0, 12);
 }
 
 // env: {ENV, JOIN_KEY, LOBBY_MASTER_KEY, INTERNAL_PORT, GAME_HOST, GAME_PORTS}. manifest: {read()}. host: host.js's
-// createHost() or a test double. config: () => the remote config view.
+// createHost() or a test double. config: () => the remote config view. readLoadout (RJ 612): uid -> a promise of what
+// they wear (storage/shop.js partyLoadout over the brain's catalog; null for no such account); none: every member wears
+// the base look until an equip.
 function createMatchRegistry({
   env, manifest, host, config,
+  readLoadout = null,
   now = () => Date.now(),
   random = Math.random,
   logger = log,
@@ -255,6 +277,8 @@ function createMatchRegistry({
   let partySigs = new Map();
   let exitSigs = new Map();
   let partiesWereOn = true;
+  // RJ 612: uid -> {n: their loadout reads in flight, newer: the loadout an equip noted meanwhile, or null}.
+  const loadoutReads = new Map();
 
   // Serialises everything that awaits (spawns, process listing) so two joins never take the same port. Whatever ran
   // may have moved a seat or a party: presence and the parties are compared afterwards.
@@ -1014,6 +1038,7 @@ function createMatchRegistry({
       user_id: m.uid, username: m.uname, slot: m.slot, guest: m.guest,
       with_leader: !!L && ownSeatLobby(m.uid, party) === L,
       away: parties.away(m.uid),
+      loadout: { ...m.loadout },
     }));
     const view = { id: party.id, leader: party.leader, members };
     if (L) {
@@ -1325,18 +1350,90 @@ function createMatchRegistry({
     });
   }
 
+  // RJ 612: reads <uids>' loadouts (outside the lock: the database), each account registered while its read is in
+  // flight, so that an equip landing meanwhile (noteLoadout) wins over the read it raced. Never rejects: a read that
+  // fails is logged and is the base look, `failed`. Resolves {get(uid): {loadout, failed} | null, done()}; done() once
+  // the reads are applied.
+  async function readLoadouts(uids) {
+    const ids = [...new Set(uids)];
+    for (const uid of ids) {
+      const r = loadoutReads.get(uid) || { n: 0, newer: null };
+      r.n++;
+      loadoutReads.set(uid, r);
+    }
+    const read = new Map();
+    await Promise.all(ids.map(async (uid) => {
+      try {
+        read.set(uid, { loadout: wornOf(await readLoadout(uid)), failed: false });
+      } catch (e) {
+        logger.error(`[party] reading user ${uid}'s loadout failed: ${e && e.message}; the base look until their next equip or the party's next join`);
+        read.set(uid, { loadout: wornOf(null), failed: true });
+      }
+    }));
+    return {
+      get(uid) {
+        const r = read.get(uid);
+        if (!r) return null;
+        const pending = loadoutReads.get(uid);
+        return pending && pending.newer ? { loadout: pending.newer, failed: false } : r;
+      },
+      done() {
+        for (const uid of ids) {
+          const r = loadoutReads.get(uid);
+          if (r && --r.n <= 0) loadoutReads.delete(uid);
+        }
+      },
+    };
+  }
+
+  // RJ 612: whose loadouts a join of <p> reads: nobody without a reader, while parties are off, or when the inviter
+  // cannot have a party ({party: null}); else the joiner, the inviter and every member of the inviter's party whose
+  // last read failed. A peek outside the lock: the inviter is read whatever it finds, so a party the join makes always
+  // has its leader's.
+  function loadoutsToRead(p) {
+    if (!readLoadout || !partiesOn()) return [];
+    const target = parties.of(p.inviter.uid);
+    if (!target && !parties.capable(p.inviter.uid)) return [];
+    const uids = [p.uid, p.inviter.uid];
+    if (target) for (const m of target.members.values()) if (m.loadoutFailed) uids.push(m.uid);
+    return uids;
+  }
+
+  // RJ 612: every member of <party> the join read (<worn>, readLoadouts()'s) wears what was read.
+  function wearAll(party, worn) {
+    if (!worn) return;
+    for (const m of party.members.values()) {
+      const w = worn.get(m.uid);
+      if (w) {
+        m.loadout = w.loadout;
+        m.loadoutFailed = w.failed;
+      }
+    }
+  }
+
   // POST /v1/party/join, after the route's checks (the database's, read before: none under the lock). p: {uid, uname,
   // guest, inviter: {uid, uname, guest?}, via: 'friend' | 'link', wire, fp}. Resolves {result: 'ok', party: id | null,
   // joined} (null: the inviter cannot have a party; joined: this call put them in it, so the route reads the blocks
   // again against the members as they are now) or an error that changed nothing: PARTY_FULL, PARTY_OTHER_VERSION,
-  // PARTY_MATCH_FULL.
+  // PARTY_MATCH_FULL. RJ 612: the loadouts (loadoutsToRead()) are read first, outside the lock, so the joiner's first
+  // view and every member's next one carry what the joiner (and a new party's leader) wears.
   function joinParty(p) {
+    const uids = loadoutsToRead(p);
+    if (!uids.length) return joinPartyLocked(p, null);
+    return readLoadouts(uids).then((worn) => joinPartyLocked(p, worn).finally(worn.done));
+  }
+
+  // The join itself, under the lock. worn: readLoadouts()'s, or null (nothing read).
+  function joinPartyLocked(p, worn) {
     return locked(async () => {
       if (!partiesOn()) return { result: 'ok', party: null, joined: false };
       parties.noteCall(p.uid, p);
       const target = parties.of(p.inviter.uid);
       if (!target && !parties.capable(p.inviter.uid)) return { result: 'ok', party: null, joined: false };
-      if (target && target.members.has(p.uid)) return { result: 'ok', party: target.id, joined: false };
+      if (target && target.members.has(p.uid)) {
+        wearAll(target, worn);
+        return { result: 'ok', party: target.id, joined: false };
+      }
       if (target && target.members.size >= MAX_MEMBERS) return err('PARTY_FULL');
       const leader = target ? target.leader : p.inviter.uid;
       const refused = versionRefusal(p.wire, p.fp, parties.protocolOf(leader), p.inviter.uname);
@@ -1370,6 +1467,7 @@ function createMatchRegistry({
         logger.info(`[party] ${party.id} made: ${p.inviter.uid} leads`);
       }
       const m = parties.add(party, { uid: p.uid, uname: p.uname, guest: p.guest, via: p.via, viaUid: p.inviter.uid });
+      wearAll(party, worn);
       logger.info(`[party] ${party.id}: ${p.uid} joined, slot ${m.slot} (${p.via} of ${p.inviter.uid})`
         + `${dropped ? `; ${dropped} ticket(s) of theirs dropped` : ''}`);
       settleParty(party);
@@ -1459,6 +1557,24 @@ function createMatchRegistry({
     noteParties();
   }
 
+  // RJ 612: PUT /v1/me/loadout by <uid> succeeded with <loadout> (the whole loadout its transaction read): what they
+  // wear in their party's view from now on, every member's held poll woken (noteParties), and it wins over a read of
+  // theirs in flight (readLoadouts()). Outside the lock: it touches no lobby. Returns whether they are in a party.
+  function noteLoadout(uid, loadout) {
+    const worn = wornOf(loadout);
+    const r = loadoutReads.get(uid);
+    if (r) r.newer = worn;
+    const party = parties.of(uid);
+    if (!party) return false;
+    const m = party.members.get(uid);
+    const was = JSON.stringify(m.loadout);
+    m.loadout = worn;
+    m.loadoutFailed = false;
+    if (JSON.stringify(worn) !== was) logger.info(`[party] ${party.id}: ${uid}'s loadout changed`);
+    noteParties();
+    return true;
+  }
+
   // POST /v1/party/away by <uid>: their app is away until its next poll. Outside the lock: it touches no lobby.
   function markAway(uid) {
     if (parties.markAway(uid) && parties.of(uid)) logger.info(`[party] ${parties.of(uid).id}: ${uid} away`);
@@ -1466,8 +1582,8 @@ function createMatchRegistry({
   }
 
   // The party user <uid> is in, as the social hub reads it for their view (spec 2.9): {id, leader, members: [{user_id,
-  // username, slot, guest, with_leader, away}], lobby?: {..., free}, call?: {ref, expiresAt}}, or null. Read as it is
-  // now; the hub adds each member's presence and turns expiresAt into expires_in.
+  // username, slot, guest, with_leader, away, loadout (RJ 612)}], lobby?: {..., free}, call?: {ref, expiresAt}}, or
+  // null. Read as it is now; the hub adds each member's presence and turns expiresAt into expires_in.
   function partyOf(uid) {
     const party = parties.of(uid);
     if (!party) return null;
@@ -1824,6 +1940,7 @@ function createMatchRegistry({
     kickParty,
     returnParty,
     markAway,
+    noteLoadout,
     partyBlock,
     partyUnfriend,
     notePoll,

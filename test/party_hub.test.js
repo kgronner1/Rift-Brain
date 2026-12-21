@@ -4,12 +4,16 @@
 // only for a poll with party=1 (one without is as before, its version too); `party_exit` while the party is null, for
 // 10 min, in the hash; the version moving on a party's changes and waking every member's held poll, friends or not; the
 // call's expires_in counting down outside the hash and made again in place; a party mate's presence and away waking a
-// party poll.
+// party poll. RJ 612: each member's `loadout` (read at the join, outside the lock), an equip (noteLoadout) waking every
+// member's held party poll and moving the version but never a poll without party=1, an equip racing the join's read
+// winning, a read that fails (the base look, logged, mended), and the shop closed (every slot "", nothing read).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createSocialHub, ONLINE_MS } = require('../src/social/hub');
 const { ADMITTED_HOLD_MS } = require('../src/match/registry');
 const { EXIT_MS } = require('../src/match/parties');
+const { emptyLoadout, openCatalog, SLOTS } = require('../src/contract/shop');
+const { partyLoadout } = require('../src/storage/shop');
 const { fakeFriends } = require('./friends_fixture');
 const { makeRegistry, beat, player, quietLogger } = require('./match_fixture');
 
@@ -31,9 +35,9 @@ function fakeTimers(clock) {
 }
 
 // A registry and a hub wired as app.js wires them (presence, lobbies, parties and both hooks), the store holding the
-// players made here.
-function makeStack() {
-  const m = makeRegistry({ logger: quietLogger() });
+// players made here. readLoadout (RJ 612): the registry's, if any.
+function makeStack({ readLoadout } = {}) {
+  const m = makeRegistry({ logger: quietLogger(), readLoadout });
   const timers = fakeTimers(m.clock);
   const store = fakeFriends({});
   const hub = createSocialHub({
@@ -99,9 +103,9 @@ test('the view\'s party is exactly 2.9\'s JSON: id, leader, members by slot (pre
     id,
     leader: lead.uid,
     members: [
-      { user_id: lead.uid, username: lead.uname, slot: 1, presence: 'online', guest: false, with_leader: false, away: false },
-      { user_id: mem.uid, username: mem.uname, slot: 2, presence: 'online', guest: false, with_leader: false, away: false },
-      { user_id: third.uid, username: third.uname, slot: 3, presence: 'online', guest: false, with_leader: false, away: true },
+      { user_id: lead.uid, username: lead.uname, slot: 1, presence: 'online', guest: false, with_leader: false, away: false, loadout: emptyLoadout() },
+      { user_id: mem.uid, username: mem.uname, slot: 2, presence: 'online', guest: false, with_leader: false, away: false, loadout: emptyLoadout() },
+      { user_id: third.uid, username: third.uname, slot: 3, presence: 'online', guest: false, with_leader: false, away: true, loadout: emptyLoadout() },
     ],
   });
   await poll(s, third);
@@ -270,4 +274,166 @@ test('a party mate\'s presence wakes a party poll: their app going quiet (offlin
   assert.deepEqual(h.value.party.members.map((x) => [x.presence, x.with_leader]), [['lobby', true], ['lobby', true]]);
   assert.equal(h.value.party.call, undefined);
   assert.ok(q);
+});
+
+// --- RJ 612: loadouts ----------------------------------------------------------------------------------------------
+
+const EMPTY = Object.freeze(emptyLoadout());
+
+// What each account wears, read through the registry's readLoadout; `fail` holds the uids whose next read throws,
+// `stall` the uids whose next read waits for release(uid).
+function fakeWardrobe() {
+  const w = {
+    worn: new Map(), fail: new Set(), stall: new Set(), released: new Map(), reads: [],
+    async read(uid) {
+      w.reads.push(uid);
+      if (w.fail.delete(uid)) throw new Error('the database went away');
+      if (w.stall.delete(uid)) {
+        const snapshot = { ...EMPTY, ...(w.worn.get(uid) || {}) };
+        await new Promise((resolve) => w.released.set(uid, resolve));
+        return snapshot;
+      }
+      return { ...EMPTY, ...(w.worn.get(uid) || {}) };
+    },
+    release(uid) { w.released.get(uid)(); },
+  };
+  return w;
+}
+
+const loadoutsOf = (v) => v.party.members.map((x) => [x.user_id, x.loadout]);
+
+test('RJ 612: every member\'s entry carries `loadout`, every slot of SLOTS, read at the join -- the leader\'s at the party\'s making, its menu slots seen by every member', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem] = [s.pilot(), s.pilot()];
+  w.worn.set(lead.uid, { menu_star: 'star_blue_giant', menu_planets: 'planets_ringed', ship_decor: 'decor_pennant' });
+  w.worn.set(mem.uid, { ship_vfx: 'vfx_ion_trail', card_frame: 'frame_brass' });
+  await poll(s, lead);
+  await poll(s, mem);
+  assert.equal((await accept(s, mem, lead)).result, 'ok');
+  const v = await poll(s, mem);
+  assert.deepEqual(loadoutsOf(v), [
+    [lead.uid, { ...EMPTY, menu_star: 'star_blue_giant', menu_planets: 'planets_ringed', ship_decor: 'decor_pennant' }],
+    [mem.uid, { ...EMPTY, ship_vfx: 'vfx_ion_trail', card_frame: 'frame_brass' }],
+  ]);
+  for (const x of v.party.members) assert.deepEqual(Object.keys(x.loadout), [...SLOTS], 'every slot, in order');
+  assert.deepEqual(loadoutsOf(await poll(s, lead)), loadoutsOf(v), 'every member sees the same');
+  assert.deepEqual(s.hub.partyView(mem.uid).members.map((x) => x.loadout), v.party.members.map((x) => x.loadout), 'party/join\'s answer too');
+  assert.deepEqual(w.reads.sort((a, b) => a - b), [lead.uid, mem.uid].sort((a, b) => a - b));
+});
+
+test('RJ 612: an equip (noteLoadout) wakes every member\'s held party poll with the new loadout and moves the version; a poll without party=1, and one in no party, are untouched', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem, third, out] = [s.pilot(), s.pilot(), s.pilot(), s.pilot()];
+  for (const p of [lead, mem, third, out]) await poll(s, p);
+  assert.equal((await accept(s, mem, lead)).result, 'ok');
+  assert.equal((await accept(s, third, mem)).result, 'ok');
+  const vl = (await poll(s, lead)).version;
+  const vt = (await poll(s, third)).version;
+  const plain = await poll(s, third, { party: false });
+  const hl = await hold(s, lead, vl);
+  const ht = await hold(s, third, vt);
+  const hPlain = await hold(s, mem, (await poll(s, mem, { party: false })).version, { party: false });
+  const hOut = await hold(s, out, (await poll(s, out)).version);
+
+  const now = { ...EMPTY, ship_decor: 'decor_pennant', menu_star: 'star_eureka' };
+  assert.equal(s.m.reg.noteLoadout(mem.uid, now), true);
+  await tick();
+  assert.equal(hl.done && ht.done, true, 'both held party polls woke');
+  for (const h of [hl, ht]) assert.deepEqual(h.value.party.members.find((x) => x.user_id === mem.uid).loadout, now);
+  assert.notEqual(hl.value.version, vl);
+  assert.notEqual(ht.value.version, vt);
+  await tick();
+  assert.equal(hPlain.done || hOut.done, false, 'a poll without party=1 and one outside the party stay held');
+  assert.equal((await poll(s, third, { party: false })).version, plain.version, 'without party=1: the same version');
+
+  // The same loadout again moves nothing; one outside a party is false and wakes nothing.
+  const again = await hold(s, lead, hl.value.version);
+  assert.equal(s.m.reg.noteLoadout(mem.uid, now), true);
+  assert.equal(s.m.reg.noteLoadout(out.uid, { ...EMPTY, ship_vfx: 'vfx_ion_trail' }), false);
+  await tick();
+  assert.equal(again.done || hOut.done, false);
+  // A malformed loadout (not the route's) reads as the base look where it is not an id: never a crash.
+  assert.equal(s.m.reg.noteLoadout(mem.uid, { ship_decor: 'Bad Id', menu_star: 42, card_frame: 'frame_brass', hat: 'x' }), true);
+  await tick();
+  assert.equal(again.done, true);
+  assert.deepEqual(again.value.party.members.find((x) => x.user_id === mem.uid).loadout, { ...EMPTY, card_frame: 'frame_brass' });
+});
+
+test('RJ 612: an equip landing while the join\'s read is in flight wins over that read -- the joiner\'s, and a new party\'s leader\'s', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem] = [s.pilot(), s.pilot()];
+  await poll(s, lead);
+  await poll(s, mem);
+  w.worn.set(lead.uid, { menu_star: 'star_blue_giant' });
+  w.worn.set(mem.uid, { ship_decor: 'decor_pennant' });
+  w.stall.add(lead.uid);
+  w.stall.add(mem.uid);
+  const joining = accept(s, mem, lead);
+  await tick();
+  assert.equal(s.m.reg.parties.of(mem.uid), null, 'the reads come before the lock');
+  // Both equip meanwhile (their PUTs answered while the reads are held): the reads return what they saw before.
+  const leadNow = { ...EMPTY, menu_star: 'star_eureka' };
+  const memNow = { ...EMPTY, ship_decor: 'decor_ghost_veil' };
+  assert.equal(s.m.reg.noteLoadout(lead.uid, leadNow), false, 'in no party yet');
+  assert.equal(s.m.reg.noteLoadout(mem.uid, memNow), false);
+  w.release(lead.uid);
+  w.release(mem.uid);
+  assert.equal((await joining).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, leadNow], [mem.uid, memNow]]);
+
+  // Once the reads are applied nothing is pending: a later read is what it reads.
+  const third = s.pilot();
+  await poll(s, third);
+  w.worn.set(third.uid, { card_frame: 'frame_brass' });
+  assert.equal((await accept(s, third, lead)).result, 'ok');
+  assert.deepEqual((await poll(s, third)).party.members[2].loadout, { ...EMPTY, card_frame: 'frame_brass' });
+});
+
+test('RJ 612: a read that fails is the base look, logged; the next equip mends it, and so does the party\'s next join', async () => {
+  const w = fakeWardrobe();
+  const s = makeStack({ readLoadout: w.read });
+  const [lead, mem, third, fourth] = [s.pilot(), s.pilot(), s.pilot(), s.pilot()];
+  for (const p of [lead, mem, third, fourth]) await poll(s, p);
+  w.worn.set(lead.uid, { menu_background: 'background_nebula' });
+  w.worn.set(mem.uid, { ship_vfx: 'vfx_ion_trail' });
+  w.worn.set(third.uid, { card_frame: 'frame_brass' });
+  w.fail.add(lead.uid);
+  w.fail.add(mem.uid);
+  assert.equal((await accept(s, mem, lead)).result, 'ok', 'a failed read refuses nothing');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, EMPTY], [mem.uid, EMPTY]]);
+  const failed = s.m.logger.lines.filter((l) => l.includes('loadout failed'));
+  assert.deepEqual(failed.sort(), [lead.uid, mem.uid].sort((a, b) => a - b).map((u) =>
+    `[party] reading user ${u}'s loadout failed: the database went away; the base look until their next equip or the party's next join`));
+
+  // mem equips: mended. The leader is read again at the next join (third's), as the inviter and as a failed member.
+  assert.equal(s.m.reg.noteLoadout(mem.uid, { ...EMPTY, ship_decor: 'decor_pennant' }), true);
+  w.reads.length = 0;
+  assert.equal((await accept(s, third, mem)).result, 'ok');
+  assert.deepEqual(w.reads.sort((a, b) => a - b), [lead.uid, mem.uid, third.uid].sort((a, b) => a - b),
+    'the joiner, the inviter, and the member whose read failed');
+  assert.deepEqual(loadoutsOf(await poll(s, third)), [
+    [lead.uid, { ...EMPTY, menu_background: 'background_nebula' }],
+    [mem.uid, { ...EMPTY, ship_vfx: 'vfx_ion_trail' }],
+    [third.uid, { ...EMPTY, card_frame: 'frame_brass' }],
+  ], 'mem\'s read is the database\'s (the equip above was a stand-in, not written to it)');
+  w.reads.length = 0;
+  assert.equal((await accept(s, fourth, third)).result, 'ok');
+  assert.deepEqual(w.reads.sort((a, b) => a - b), [third.uid, fourth.uid].sort((a, b) => a - b), 'nobody failed: no one else');
+});
+
+test('RJ 612: the shop closed (the catalog failed its check) -- every member reads every slot "", and nothing is read', async () => {
+  const closed = openCatalog({ schema: 2, items: [] });
+  assert.equal(closed.open, false);
+  const db = { execute() { throw new Error('the shop is closed: no read'); } };
+  const s = makeStack({ readLoadout: (uid) => partyLoadout(uid, { catalog: closed, db }) });
+  const [lead, mem] = [s.pilot(), s.pilot()];
+  await poll(s, lead);
+  await poll(s, mem);
+  assert.equal((await accept(s, mem, lead)).result, 'ok');
+  assert.deepEqual(loadoutsOf(await poll(s, mem)), [[lead.uid, EMPTY], [mem.uid, EMPTY]]);
+  assert.equal(s.m.logger.lines.some((l) => l.includes('loadout failed')), false);
+  assert.deepEqual(await partyLoadout(1, { catalog: null }), EMPTY, 'no catalog at all: the same');
 });

@@ -37,11 +37,16 @@
 //   version. What wakes a held party poll, beside the above: partyChanged(uids) (the registry's onParty: a member
 //   joining or leaving, the lead, away, with_leader, the party's lobby and its free seats, a call made or ended, a name,
 //   a party_exit set or lapsing), and a party mate's presence (presenceChanged, through partyMates()).
+// - Loadouts (RJ 612, spec 2.9's `loadout`): each member's entry carries their whole loadout, every slot of the shop's
+//   SLOTS (an item id or ""), as the registry keeps it (registry.js, "Loadouts"): read when they entered the party,
+//   replaced by each equip, which wakes every member's held party poll (onParty). In the hash, as the rest of the entry.
+//   A member the registry gives none (a test double) reads every slot "", the base look.
 // Every clock is `now()`, and every timer goes through `timers`, so tests drive both.
 
 const crypto = require('crypto');
 const log = require('../log');
 const friendStore = require('../storage/friends');
+const { emptyLoadout } = require('../contract/shop');
 
 const WAIT_CAP_SEC = 25;
 const ONLINE_MS = 40 * 1000;
@@ -146,7 +151,7 @@ function createSocialHub({
     }
     const members = p.members.map((m) => ({
       user_id: m.user_id, username: m.username, slot: m.slot, presence: presence(m.user_id), guest: m.guest,
-      with_leader: m.with_leader, away: m.away,
+      with_leader: m.with_leader, away: m.away, loadout: m.loadout || emptyLoadout(),
     }));
     const shown = { id: p.id, leader: p.leader, members };
     if (p.lobby) shown.lobby = p.lobby;

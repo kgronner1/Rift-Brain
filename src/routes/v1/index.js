@@ -10,7 +10,7 @@
 // queue (M6) and, with a registry, the lobby wait. The friends routes (RJ 496) always are, over the social hub given
 // (social/hub.js; the brain's main() makes it, wired to the registry's presence), or one of their own. The party routes
 // (RJ 604, /v1/party/*) are there with a registry, whose parties the hub shows (partyOf, partyExitOf, partyMates,
-// onParty).
+// onParty); an equip (PUT /v1/me/loadout) tells the registry what the caller wears in it (RJ 612, noteLoadout).
 
 const express = require('express');
 const { fail } = require('../../contract/envelope');
@@ -87,7 +87,7 @@ function createV1Router({ env, remote, now = () => Date.now(), limiter = createR
   registerSessionRoutes(router, { ...deps, ...(credentialStore ? { credentials: credentialStore } : {}) });
   registerAccountRoutes(router, deps);
   registerMeRoutes(router, { ...deps, match, social, ...accounts, ...shop, ...accolades, catalog, ...(payloadStore ? { payload: payloadStore } : {}) });
-  registerShopRoutes(router, { ...deps, ...accounts, ...shop, catalog });
+  registerShopRoutes(router, { ...deps, ...accounts, ...shop, catalog, match });
   registerUserRoutes(router, deps);
   registerInviteRoutes(router, { ...deps, ...invites });
   registerFriendRoutes(router, { ...deps, social, match, ...friends, ...accounts });

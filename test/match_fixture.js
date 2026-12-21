@@ -59,7 +59,8 @@ function quietLogger() {
 }
 
 // opts: entries, view patch fn, bootGraceMs (0 by default: most tests start past the adoption window), host, clock,
-// followWindowMs (RJ 458; the registry's 600 s by default), env (ENV by default).
+// followWindowMs (RJ 458; the registry's 600 s by default), env (ENV by default), readLoadout (RJ 612; none by
+// default: every party member wears the base look).
 function makeRegistry(opts = {}) {
   const clock = opts.clock || { t: T0 };
   const host = opts.host || fakeHost();
@@ -71,6 +72,7 @@ function makeRegistry(opts = {}) {
     bootGraceMs: opts.bootGraceMs === undefined ? 0 : opts.bootGraceMs,
     random: opts.random || Math.random,
     ...(opts.followWindowMs === undefined ? {} : { followWindowMs: opts.followWindowMs }),
+    ...(opts.readLoadout === undefined ? {} : { readLoadout: opts.readLoadout }),
   });
   return { reg, host, view, manifest, clock, logger, advance: (ms) => { clock.t += ms; } };
 }

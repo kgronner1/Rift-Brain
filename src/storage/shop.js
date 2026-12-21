@@ -16,7 +16,7 @@
 const { getDB } = require('../db');
 const { loadAccoladeColumns, loadAccoladeTimeColumns, quoteColumn } = require('./columns');
 const { lockTotals, insertLedgerRow } = require('./payloadLedger');
-const { SLOTS } = require('../contract/shop');
+const { SLOTS, emptyLoadout } = require('../contract/shop');
 const { PURCHASE_REF_PREFIX } = require('../contract/payload');
 const log = require('../log');
 
@@ -31,11 +31,6 @@ const READ_COMMITTED = 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED';
 
 function secs(v) {
   return v === null || v === undefined ? null : Math.floor(Number(v));
-}
-
-// Every slot of SLOTS, empty.
-function emptyLoadout() {
-  return Object.fromEntries(SLOTS.map((s) => [s, '']));
 }
 
 // A loadout from user_loadout rows ({slot, item_id}; a LEFT JOIN's empty row is skipped), read-time validated: every
@@ -380,6 +375,14 @@ async function getLoadout(userId, { catalog, db = getDB() } = {}) {
   return loadoutView(rows, catalog);
 }
 
+// RJ 612: what a party member wears in the party view (Wobble Planet specs/friends.md 2.9): getLoadout()'s, or every
+// slot "" while the shop is closed (the catalog failed its check at boot), with no read. null when there is no such
+// account. The match registry's readLoadout (app.js).
+async function partyLoadout(userId, { catalog, db } = {}) {
+  if (!catalog || !catalog.open) return emptyLoadout();
+  return getLoadout(userId, db ? { catalog, db } : { catalog });
+}
+
 module.exports = {
   REFUSAL_CODES,
   emptyLoadout,
@@ -393,4 +396,5 @@ module.exports = {
   purchaseItem,
   equipItem,
   getLoadout,
+  partyLoadout,
 };

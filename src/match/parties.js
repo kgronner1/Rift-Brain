@@ -9,7 +9,9 @@
 //   the others the lowest free slot as they join, kept while they stay (the strip's colour); a new leader keeps theirs.
 //   A player is in at most one party. Each member remembers how they came: `friend` (an in-app invite from viaUid),
 //   `link` (viaUid's invite link), or `leader` (the party was made around them); and `call`, the seat the registry
-//   holds for them in the party's lobby ({lobbyId, seat}), if any.
+//   holds for them in the party's lobby ({lobbyId, seat}), if any. RJ 612: and `loadout`, what they wear in the party
+//   view (every slot of the shop's SLOTS; the base look, every slot "", until the registry sets it), and
+//   `loadoutFailed`, whether that came from a read that failed (the registry reads it again at the party's next join).
 // - An app, per account: when it last polled GET /v1/me/social, when it last polled with party=1 (capable: an app with
 //   parties, for windowMs), its away mark (POST /v1/party/away, until its next poll), its latest protocol (X-RJ-Wire /
 //   X-RJ-Wire-Fp of a poll or a party call), and the username and guest flag its latest poll read (so a member's entry
@@ -24,6 +26,8 @@
 // - party_exit (spec 2.9, "The view"): why a player's last party ended for them, when it was not their own leave:
 //   {reason: inactive | kicked | removed | ended, by?, at}, kept EXIT_MS. Joining a party, or leaving one by their own
 //   hand, forgets it. A member who never saw their party (saw()) gets none.
+
+const { emptyLoadout } = require('../contract/shop');
 
 const MAX_MEMBERS = 4;
 // The social hub's ONLINE_MS (spec 2.2): an app that polled this recently is online, and a member whose app has not is
@@ -171,7 +175,7 @@ function createParties({ now, windowMs, newId }) {
   // --- membership --------------------------------------------------------------------------------------------------
 
   function newMember(fields) {
-    return { call: null, joinedAt: now(), heardAt: -Infinity, ...fields };
+    return { call: null, joinedAt: now(), heardAt: -Infinity, loadout: emptyLoadout(), loadoutFailed: false, ...fields };
   }
 
   // A new party led by <uid> (slot 1). Its name and guest flag are its app's latest poll's, else the ones given. The

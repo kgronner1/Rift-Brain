@@ -35,6 +35,11 @@ function isObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+// Every slot of SLOTS, empty: the base look.
+function emptyLoadout() {
+  return Object.fromEntries(SLOTS.map((s) => [s, '']));
+}
+
 function show(v) {
   const s = JSON.stringify(v);
   return s === undefined ? String(v) : (s.length > 60 ? `${s.slice(0, 57)}...` : s);
@@ -134,6 +139,7 @@ module.exports = {
   PRICE_MIN,
   PRICE_MAX,
   MAX_ITEMS,
+  emptyLoadout,
   validateCatalog,
   openCatalog,
 };
