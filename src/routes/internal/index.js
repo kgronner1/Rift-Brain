@@ -29,7 +29,8 @@
 //   GET  /internal/v1/users/:id/player-card
 //   GET  /internal/v1/users/:id/loadout    -> {user_id, loadout} (RJ 601, specs/shop.md 2.6.5): every slot, the item id
 //     or ""; an account that does not exist answers every slot "" (as mutes answers []). No seat check. INTERNAL while
-//     the shop's catalog is invalid. Nothing reads it yet: the replication milestone will, at seat time.
+//     the shop's catalog is invalid. The game server reads it as each account takes a seat and again at every PREGAME
+//     (RJ 612; Wobble Planet docs/cosmetics.md).
 //   GET  /internal/v1/users/:id/mutes       -> {user_id, muted_user_ids}: every account with a mute or block row either
 //     way with this one (RJ 496; Wobble Planet specs/friends.md, 2.5), ascending; a deleted account answers []. The game
 //     server reads it as each account takes a seat and refuses an emote between a pair named here.
