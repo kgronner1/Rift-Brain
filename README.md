@@ -1085,10 +1085,12 @@ nothing: who is in the party is the registry's (above) and reaches the client in
 is any `[a-z0-9_]{1,32}`, and no message reads or writes the database. Choices the contract leaves open are marked
 `(gap-fill)` in the code.
 
-- **Connecting:** the session token in `Authorization: Bearer`, checked once, as the connection opens. The handshake is
-  always completed; a refusal then closes with a code, since Godot's client cannot read an HTTP refusal. Checked in
-  order: the session, the flags, the connects a minute, the party. The `X-RJ-*` headers are not read.
-- **Messages:** JSON objects in text frames, `t` the type; a type or a field not known is ignored.
+- **Connecting:** the session token in `Authorization: Bearer`, checked as the connection opens; the connection ends at
+  the first ping after the token's `exp`. The handshake is always completed; a refusal then closes with a code, since
+  Godot's client cannot read an HTTP refusal. Checked in order: the session, the flags, the connects a minute, the
+  party. The `X-RJ-*` headers are not read.
+- **Messages:** JSON objects in text frames, `t` the type. A type or a field not known is ignored, and so is an `at` or a
+  `jump` whose planet is missing or no id.
 
   | from | message | |
   |---|---|---|
@@ -1099,26 +1101,29 @@ is any `[a-z0-9_]{1,32}`, and no message reads or writes the database. Choices t
   | brain | `{"t":"jump","user_id":7,"from":"<id>","to":"<id>"}` | another member's ship jumps; `from` `""` when they had said nothing yet |
 
   A `planet` of `""` is "not on the menu": not connected, or connected and nothing said yet. It lives on the connection,
-  so a member who connects again starts from `""`. Nobody hears their own messages.
-- **Closing:**
+  so a member who connects again starts from `""`, and it goes as soon as their close frame arrives. Nobody hears their
+  own messages.
+- **Closing**, and what the client does next:
 
-  | code | |
-  |---|---|
-  | 4400 | a message that can't be read (no JSON object with a string `t`, an `at` or a `jump` without a planet's id, a binary frame, text not UTF-8) or over 256 bytes |
-  | 4401 | no session, or a bad or expired one (the reason says `AUTH_REQUIRED` or `AUTH_EXPIRED`) |
-  | 4403 | not in a party, or out of the one the connection was opened in: LEAVE (signing out sends it), KICK, the away kick, a block, the party's end, an account's delete, joining another party |
-  | 4404 | `flags.party_room`, `flags.parties` or `flags.friends` is off; an open connection closes within 20 s of the brain reading it |
-  | 4409 | the account opened a newer connection (the newest wins) |
-  | 4429 | over 4 connects a minute by one account; the connection it has stays |
-  | 1012 | the brain is stopping (SIGINT or SIGTERM: it says so, for at most a second, then ends as before) |
+  | code | | the client |
+  |---|---|---|
+  | 4400 | a message that can't be read (no JSON object with a string `t`, a binary frame, text not UTF-8, a broken frame) or over 256 bytes | reconnects with backoff |
+  | 4401 | no session, a bad one or an expired one, also one that ran out while connected (the reason says `AUTH_REQUIRED` or `AUTH_EXPIRED`) | refreshes the session, then reconnects |
+  | 4403 | not in the party this connection was opened for: LEAVE (signing out sends it), KICK, the away kick, a block, the party's end, an account's delete, moving to another party; or in none | reconnects only if the social view's party is not the one this connection was opened for; else waits for a party change |
+  | 4404 | `flags.party_room`, `flags.parties` or `flags.friends` is off; an open connection closes within 20 s of the brain reading it | tries again at the next arrival on the main menu |
+  | 4409 | the account opened a newer connection (the newest wins) | not until the next arrival on the main menu |
+  | 4429 | over 4 connects a minute by one account (the connection it has stays), or a connection that had 1,000 things dropped | reconnects with backoff |
+  | 1012 | the brain is stopping (SIGINT or SIGTERM: it says so, for at most a second, then ends as before) | reconnects with backoff |
+  | 1001 | not the brain's: a Caddy reload closes every connection through it | reconnects with backoff |
+  | 1006 | nobody's: the connection was lost without a goodbye (Godot reads -1) | reconnects with backoff |
 
-  A Caddy reload closes every connection through it with 1001, and a client gone without a goodbye reads 1006.
-- **Limits:** a burst of 20 messages, then 10 a second, per connection (the rest dropped, and logged once a minute); a
-  ping every 20 s, and a connection that misses two pongs is cut, as is one that lets 64 KB wait to be read. Any other
-  upgrade on the listener is refused with 400.
+- **Limits:** a burst of 20 messages, then 10 a second, per connection, a client's own pings and the pongs nobody asked
+  for counted with them (the rest dropped, logged once a minute, and the connection closed at 1,000 dropped); a ping
+  every 20 s, and a connection that misses two pongs is cut, as is one that lets 64 KB wait to be read. Any other upgrade
+  on the listener is refused with 400.
 - **Config:** `flags.party_room` (default true) in both sources; publish it only after Wobble Planet's half has merged,
   since `publish.sh` runs the client's parser.
-- **Logs:** `[room] <party>: <uid> connected`, `gone (<why>)`, `sends too much; <n> message(s) dropped ...`;
+- **Logs:** `[room] <party>: <uid> connected`, `gone (<why>)`, `sends too much; <n> dropped so far`;
   `[room] <uid or -> refused (<code> <why>)`; `[room] the brain is stopping: closing <n> connection(s)`. With
   `LOG_DEBUG=1` in `.env`, each `[room] <party>: <uid> jumps <from> -> <to>` too (`log.debug()`).
 - **By hand**, from this directory, with the session token of an account in a party (it says where its ship is, then
@@ -1130,5 +1135,6 @@ is any `[a-z0-9_]{1,32}`, and no message reads or writes the database. Choices t
 
 **Tests.** `test/party_room.test.js` (a real listener and real `ws` clients: every message and close code, members taken
 out every way, a jump arriving once its member is out, two parties, reconnects, messages broken, too big and too many,
-missed pongs, the brain's stop), `test/party_config.test.js` (the flag). Checked by hand (2026-12-20) through the box's
-site file in caddy 2.11, held for 65 s, and with Godot 4.6's `WebSocketPeer`.
+missed pongs, a session running out, floods, closes never answered, the brain's stop), `test/party_config.test.js` (the
+flag). Checked by hand (2026-12-20) through the box's site file in caddy 2.11, held for 65 s, and with Godot 4.6's
+`WebSocketPeer`.
