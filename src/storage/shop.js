@@ -8,8 +8,9 @@
 // match results and a delete of the same account are serialized. Every read after the lock is a locking read. The
 // purchase and the equip run READ COMMITTED (implementation choice, not in the contract): a locking read of a row that
 // is not there then takes no gap lock, so two accounts buying at the same moment never deadlock on a shared gap of
-// user_items' or payload_ledger's index. Within one account the user_stats lock (purchases) or the users lock (equips)
-// serializes them, as the contract says.
+// user_items' or payload_ledger's index. Within one account the user_stats lock serializes purchases, and equips take the
+// users row FOR UPDATE to serialize theirs (RJ 612: a shared lock let two equips of different slots both read before
+// either committed, each answering without the other's, and the party view shows an equip's answer).
 //
 // Times in answers are whole Unix seconds (UNIX_TIMESTAMP of the database's own TIMESTAMP columns).
 
@@ -316,7 +317,8 @@ async function purchaseItem(userId, itemId, price, { catalog, db = getDB() } = {
   return out;
 }
 
-// PUT /v1/me/loadout's write (2.6.3): one transaction whose first statement locks the users row (deletion's order). The
+// PUT /v1/me/loadout's write (2.6.3): one transaction whose first statement locks the users row FOR UPDATE (deletion's
+// order; two equips of one account queue on it, so the later answer always holds the earlier's change, RJ 612). The
 // route has checked that slot is a slot and item_id is "" or an id. Returns {loadout} (the whole loadout as this
 // transaction read it), or {refused: 'gone' | 'unknown_item' | 'wrong_slot' | 'not_owned'}, nothing written. item_id
 // "" clears the slot (nothing there is fine).
@@ -326,7 +328,7 @@ async function equipItem(userId, slot, itemId, { catalog, db = getDB() } = {}) {
   try {
     await conn.query(READ_COMMITTED);
     await conn.beginTransaction();
-    const [users] = await conn.execute('SELECT user_id FROM users WHERE user_id = ? LOCK IN SHARE MODE', [userId]);
+    const [users] = await conn.execute('SELECT user_id FROM users WHERE user_id = ? FOR UPDATE', [userId]);
     if (!users.length) {
       await conn.rollback();
       return { refused: 'gone' };
