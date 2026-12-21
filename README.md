@@ -1117,7 +1117,7 @@ is any `[a-z0-9_]{1,32}`, and no message reads or writes the database. Choices t
   | 4403 | not in the party this connection was opened for: LEAVE (signing out sends it), KICK, the away kick, a block, the party's end, an account's delete, moving to another party; or in none | reconnects only if the social view's party is not the one this connection was opened for; else waits for a party change |
   | 4404 | `flags.party_room`, `flags.parties` or `flags.friends` is off; an open connection closes within 20 s of the brain reading it | tries again at the next arrival on the main menu |
   | 4409 | the account opened a newer connection (the newest wins) | not until the next arrival on the main menu |
-  | 4429 | over 4 connects a minute by one account (the connection it has stays), or a connection that had 1,000 things dropped | reconnects with backoff |
+  | 4429 | over 12 connects a minute by one account (the connection it has stays), or a connection that had 1,000 things dropped | reconnects with backoff |
   | 1012 | the brain is stopping (SIGINT or SIGTERM: it says so, for at most a second, then ends as before) | reconnects with backoff |
   | 1001 | not the brain's: a Caddy reload closes every connection through it | reconnects with backoff |
   | 1006 | nobody's: the connection was lost without a goodbye (Godot reads -1) | reconnects with backoff |

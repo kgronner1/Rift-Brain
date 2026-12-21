@@ -38,7 +38,8 @@ const BURST = 20;
 const PER_SEC = 10;
 const DROP_LOG_MS = 60 * 1000;
 const DROPPED_MAX = 1000;
-const CONNECTS_PER_MIN = 4;
+// Far over what a player does: each return to the main menu, or to the app, in a party is one.
+const CONNECTS_PER_MIN = 12;
 const PING_MS = 20 * 1000;
 const MISSED_PONGS = 2;
 // What a client that answers pings but does not read may leave waiting. A jump is some 70 bytes, so this is far more than

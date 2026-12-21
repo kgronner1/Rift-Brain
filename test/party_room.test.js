@@ -591,6 +591,17 @@ test('4429 once DROPPED_MAX were dropped, pings and pongs nobody asked for count
   assert.deepEqual(await a.next(), isAt(8, ''));
 });
 
+test('ten quick laps from the menu to a run and back within a minute: every connect is taken', async (t) => {
+  const s = await start(t);
+  await s.party(7, 8);
+  for (let lap = 0; lap < 10; lap++) {
+    const c = await s.enter(8);
+    c.ws.close(1000);
+    await c.closed();
+    s.advance(5 * 1000);
+  }
+});
+
 test(`4429: over ${CONNECTS_PER_MIN} connects a minute by one account; the connection it has stays, and no other account pays for it`, async (t) => {
   const s = await start(t);
   await s.party(7, 8);
