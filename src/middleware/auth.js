@@ -7,22 +7,33 @@
 const { fail } = require('../contract/envelope');
 const { verifySession, nowSecFrom } = require('../auth/tokens');
 
-function bearer(req) {
-  const h = req.get('Authorization');
-  if (typeof h !== 'string') return null;
-  const m = h.match(/^\s*Bearer\s+(\S+)\s*$/i);
+function bearerOf(header) {
+  if (typeof header !== 'string') return null;
+  const m = header.match(/^\s*Bearer\s+(\S+)\s*$/i);
   return m ? m[1] : null;
+}
+
+function bearer(req) {
+  return bearerOf(req.get('Authorization'));
+}
+
+// The session an Authorization header carries: {session: {uid, iat, exp}}, or {code: AUTH_REQUIRED | AUTH_EXPIRED}.
+// Also what the party room checks (RJ 614, social/partyRoom.js), which is no Express route.
+function readSession(header, { keyHex, serverEnv, nowMs }) {
+  const token = bearerOf(header);
+  if (!token) return { code: 'AUTH_REQUIRED' };
+  const r = verifySession(token, { keyHex, env: serverEnv, nowSec: nowSecFrom(nowMs) });
+  if (!r.ok) return { code: r.reason === 'expired' ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED' };
+  if (!Number.isInteger(r.payload.uid) || r.payload.uid <= 0) return { code: 'AUTH_REQUIRED' };
+  return { session: { uid: r.payload.uid, iat: r.payload.iat, exp: r.payload.exp } };
 }
 
 function requireSession({ keyHex, serverEnv, now = () => Date.now() }) {
   return function requireSessionMiddleware(req, res, next) {
     try {
-      const token = bearer(req);
-      if (!token) fail('AUTH_REQUIRED');
-      const r = verifySession(token, { keyHex, env: serverEnv, nowSec: nowSecFrom(now()) });
-      if (!r.ok) fail(r.reason === 'expired' ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED');
-      if (!Number.isInteger(r.payload.uid) || r.payload.uid <= 0) fail('AUTH_REQUIRED');
-      req.session = { uid: r.payload.uid, iat: r.payload.iat, exp: r.payload.exp };
+      const r = readSession(req.get('Authorization'), { keyHex, serverEnv, nowMs: now() });
+      if (r.code) fail(r.code);
+      req.session = r.session;
       next();
     } catch (e) {
       next(e);
@@ -45,4 +56,4 @@ function optionalSession(opts) {
   };
 }
 
-module.exports = { requireSession, optionalSession, bearer };
+module.exports = { requireSession, optionalSession, readSession, bearer };

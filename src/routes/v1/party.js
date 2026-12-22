@@ -7,7 +7,8 @@
 //   POST /v1/party/away    🔒 {}                                    -> {}
 // None is a multiplayer route (gates 4 and 5 do not apply). Taking a seat in the party's lobby is
 // POST /v1/match/join {mode: "join_party"} (match.js, the registry); the party itself is the registry's
-// (match/registry.js, match/parties.js), and each member's view of it the social hub's (social/hub.js).
+// (match/registry.js, match/parties.js), and each member's view of it the social hub's (social/hub.js). GET
+// /v1/party/room (RJ 614) is a WebSocket, not a route: social/partyRoom.js.
 //
 // POST /v1/party/join accepts an invite into the inviter's party. In order:
 // - the session; VALIDATION for the body's shape (exactly one of `friend` and `invite`; a friend that is no user id; an

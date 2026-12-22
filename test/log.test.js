@@ -57,6 +57,14 @@ test('nothing secret reaches the console through any level, objects and errors i
   assert.ok(text.includes('verify failed for [redacted]'));
 });
 
+test('debug lines are written only once setDebug(true) says so (RJ 614), redacted like the rest', (t) => {
+  t.after(() => log.setDebug(false));
+  assert.equal(captured(t, () => log.debug('quiet')), '');
+  log.setDebug(true);
+  const text = captured(t, () => log.debug(`session ${SESSION}`));
+  assert.equal(text, 'session [redacted]');
+});
+
 test('cycles and depth do not throw', () => {
   const a = { x: 1 };
   a.self = a;

@@ -24,6 +24,7 @@ const { createFeedbackSheetStore } = require('./storage/feedback');
 const { createGuestCull } = require('./guests/cull');
 const { createInviteSweep } = require('./invites/sweep');
 const { createSocialHub } = require('./social/hub');
+const { createPartyRoom } = require('./social/partyRoom');
 const { openCatalog } = require('./contract/shop');
 const { logCatalogOpened, checkCatalogSources, partyLoadout } = require('./storage/shop');
 
@@ -125,6 +126,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  log.setDebug(env.LOG_DEBUG);
   log.info(`Rift brain ENV=${env.ENV}`);
 
   initDB(env.MYSQL);
@@ -170,7 +172,8 @@ async function main() {
   match.onPresence(social.presenceChanged);
   match.onParty(social.partyChanged);
   social.start();
-  await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  const server = await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  startPartyRoom(server, { env, config, match });
   // RJ 601: each accolade item's key against the two accolade tables; never throws, and closes nothing (such an item
   // stays locked). Not awaited: the rest of the boot does not wait on it.
   checkCatalogSources(catalog);
@@ -183,6 +186,28 @@ async function main() {
     log.info(`[invites] links are ${env.JOIN_URL_BASE}/<id>; the lookup's CORS allows ${env.JOIN_PAGE_ORIGINS.join(', ') || 'no origin'}; a follow waits ${env.FOLLOW_WINDOW_SEC} s`);
   }
   else log.warn(`[invites] JOIN_URL_BASE is not set for ENV=${env.ENV}: POST /v1/me/invites answers INTERNAL`);
+}
+
+// RJ 614: the party room (social/partyRoom.js), a WebSocket on the public listener: closed for whoever the registry takes
+// out of their party, pinging, and closed before the brain stops. deps: createPartyRoom()'s; proc: the process, or a
+// test's.
+function startPartyRoom(server, { proc = process, ...deps }) {
+  const room = createPartyRoom(deps);
+  deps.match.onParty(room.partyChanged);
+  room.attach(server);
+  room.start();
+  closeRoomOnSignal(room, proc);
+  return room;
+}
+
+// pm2 stops the brain with SIGINT (a local stack, SIGTERM). The room's members hear 1012 first, for at most a second (pm2
+// allows 5); then the signal is raised again, to end the process as it always has.
+function closeRoomOnSignal(room, proc = process) {
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    proc.once(sig, () => {
+      room.shutdown().catch((e) => log.error('[room] shutdown failed:', e)).finally(() => proc.kill(proc.pid, sig));
+    });
+  }
 }
 
 // RJ 489: feedback rows go to the Player Feedback sheet only when the box's .env names it (ops/feedback/README.md);
@@ -205,4 +230,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { createPublicApp, createInternalApp, main };
+module.exports = { createPublicApp, createInternalApp, startPartyRoom, closeRoomOnSignal, main };

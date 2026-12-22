@@ -55,7 +55,7 @@ function fakeHost() {
 function quietLogger() {
   const lines = [];
   const add = (...a) => lines.push(a.join(' '));
-  return { lines, info: add, warn: add, error: add };
+  return { lines, debug: add, info: add, warn: add, error: add };
 }
 
 // opts: entries, view patch fn, bootGraceMs (0 by default: most tests start past the adoption window), host, clock,
