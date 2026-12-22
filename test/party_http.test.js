@@ -5,8 +5,9 @@
 // outside the registry's lock and again after the join (a block racing it); POST /v1/party/leave, kick, return and
 // away; GET /v1/me/social?party=1 (a guest's view, the party, party_exit, a held poll woken for a non-friend);
 // join_party, PARTY_AWAY and a party's LOBBY_FULL through /v1/match/join; and a block, an unfriend and an account
-// deletion taking members out. The stores are test fakes (friends_fixture.js and an invite store); parties.db.test.js
-// drives the real ones.
+// deletion taking members out. RJ 612: each member's `loadout` (read at the join, the leader's at the party's making),
+// an equip over PUT /v1/me/loadout waking the other members' held polls, a refused equip changing nothing. The stores
+// are test fakes (friends_fixture.js, an invite store and a shop store); parties.db.test.js drives the real ones.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createPublicApp } = require('../src/app');
@@ -18,8 +19,11 @@ const { newInviteId } = require('../src/storage/invites');
 const { JOINS_PER_HOUR, LEAVES_PER_HOUR, AWAYS_PER_HOUR } = require('../src/routes/v1/party');
 const { SOCIAL_POLLS_PER_HOUR } = require('../src/routes/v1/friends');
 const { ADMITTED_HOLD_MS, SEAT_RESERVATION_MS } = require('../src/match/registry');
+const { SLOTS } = require('../src/contract/shop');
 const { SESSION_KEY, JOIN_KEY, FP_A, FP_B, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
 const { fakeFriends } = require('./friends_fixture');
+
+const EMPTY = Object.freeze(Object.fromEntries(SLOTS.map((x) => [x, ''])));
 
 // 7..12 are accounts; 20 and 21 are guests.
 const USERS = {
@@ -62,15 +66,39 @@ function fakeInvites(friends) {
   };
 }
 
+// RJ 612: the shop's tables as the party routes see them: what each account wears (EMPTY unless set), an equip that
+// changes it (refused not_owned for an item in `unowned`), and the registry's readLoadout over it (`reads` counts them).
+function fakeShop(friends) {
+  const worn = new Map();
+  const shop = {
+    worn,
+    unowned: new Set(),
+    reads: [],
+    async getLoadout(uid) {
+      shop.reads.push(uid);
+      if (!friends.accounts.has(uid)) return null;
+      return { ...EMPTY, ...(worn.get(uid) || {}) };
+    },
+    async equipItem(uid, slot, itemId) {
+      if (!friends.accounts.has(uid)) return { refused: 'gone' };
+      if (shop.unowned.has(itemId)) return { refused: 'not_owned' };
+      worn.set(uid, { ...(worn.get(uid) || {}), [slot]: itemId });
+      return { loadout: { ...EMPTY, ...worn.get(uid) } };
+    },
+  };
+  return shop;
+}
+
 async function start(t, { flags = {} } = {}) {
   for (const k of ['log', 'warn', 'error']) t.mock.method(console, k, () => {});
   const logger = quietLogger();
-  const m = makeRegistry({ logger });
+  const friends = fakeFriends(USERS);
+  const shop = fakeShop(friends);
+  const m = makeRegistry({ logger, readLoadout: (uid) => shop.getLoadout(uid) });
   Object.assign(m.view.flags, flags);
   const remote = createRemoteConfig({ env: 'dev', url: null });
   remote._set(m.view);
   const now = () => m.clock.t;
-  const friends = fakeFriends(USERS);
   friends.userExists = async (uid) => friends.accounts.has(uid);
   friends.verifyUserPassword = async (uid) => (friends.accounts.has(uid) ? 'ok' : 'gone');
   friends.deleteUser = async (uid) => {
@@ -92,12 +120,16 @@ async function start(t, { flags = {} } = {}) {
   };
   const app = createPublicApp(null, { v1: {
     env: { ...ENV, SESSION_KEY, JOIN_URL_BASE: 'https://join.example.test' }, remote, now, match: m.reg, findUser,
-    friendStore: friends, accountStore: friends, inviteStore: invites, social,
+    friendStore: friends, accountStore: friends, inviteStore: invites, social, shopStore: shop,
   } });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-  t.after(() => server.close());
+  // A poll still held when a test fails would keep the server (and the whole file) open.
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
   const base = `http://127.0.0.1:${server.address().port}`;
   const session = (uid) => signSession({ uid, env: 'dev', nowSec: Math.floor(m.clock.t / 1000), keyHex: SESSION_KEY }).token;
   const call = async (method, path, { uid = 7, body, hdr = {} } = {}) => {
@@ -120,7 +152,10 @@ async function start(t, { flags = {} } = {}) {
   const matchJoin = (uid, b) => call('POST', '/v1/match/join', { uid, body: b });
   const mint = async (uid) => ok(await call('POST', '/v1/me/invites', { uid })).invite.id;
   const inviteFriend = async (from, to) => ok(await call('POST', `/v1/friends/${to}/invite`, { uid: from }));
-  return { ...m, call, poll, join, leave, kick, back, away, matchJoin, mint, inviteFriend, friends, invites, social };
+  const equip = (uid, slot, itemId) => call('PUT', '/v1/me/loadout', { uid, body: { slot, item_id: itemId } });
+  return {
+    ...m, call, poll, join, leave, kick, back, away, matchJoin, mint, inviteFriend, equip, friends, invites, social, shop,
+  };
 }
 
 function assertError(r, code, { message } = {}) {
@@ -187,14 +222,97 @@ test('party/join {friend}: {party} as the view shows it; 7 leads, the invite is 
     id: s.reg.parties.of(7).id,
     leader: 7,
     members: [
-      { user_id: 7, username: 'nova', slot: 1, presence: 'online', guest: false, with_leader: false, away: false },
-      { user_id: 8, username: 'vega', slot: 2, presence: 'online', guest: false, with_leader: false, away: false },
+      { user_id: 7, username: 'nova', slot: 1, presence: 'online', guest: false, with_leader: false, away: false, loadout: EMPTY },
+      { user_id: 8, username: 'vega', slot: 2, presence: 'online', guest: false, with_leader: false, away: false, loadout: EMPTY },
     ],
   });
   assert.deepEqual(s.social.invitersOf(8), [], 'joining drops the friend\'s in-app invite');
   assertError(await s.join(8, { friend: 7 }), 'INVITE_INVALID', {});
   const poll8 = ok(await s.poll(8));
   assert.deepEqual(poll8.party, d.party, 'the long-poll\'s party is the same');
+});
+
+test('RJ 612: every member\'s entry carries `loadout`, every slot of SLOTS, read at the join -- the leader\'s at the party\'s making, its menu slots too; a later join reads only what is not known', async (t) => {
+  const s = await start(t);
+  s.shop.worn.set(7, { menu_star: 'star_blue_giant', menu_background: 'background_nebula', ship_decor: 'decor_pennant' });
+  s.shop.worn.set(8, { ship_vfx: 'vfx_ion_trail', card_frame: 'frame_brass' });
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  await s.inviteFriend(7, 8);
+  const d = ok(await s.join(8, { friend: 7 }));
+  const lead = { ...EMPTY, menu_star: 'star_blue_giant', menu_background: 'background_nebula', ship_decor: 'decor_pennant' };
+  const vega = { ...EMPTY, ship_vfx: 'vfx_ion_trail', card_frame: 'frame_brass' };
+  assert.deepEqual(d.party.members.map((x) => [x.user_id, x.loadout]), [[7, lead], [8, vega]]);
+  for (const x of d.party.members) assert.deepEqual(Object.keys(x.loadout), [...SLOTS], 'every slot, in order');
+  assert.deepEqual(ok(await s.poll(8)).party, d.party, 'the long-poll\'s party is the same');
+  assert.deepEqual(s.shop.reads.sort((a, b) => a - b), [7, 8], 'the joiner and the inviter, once each');
+
+  s.shop.reads.length = 0;
+  const id = await s.mint(8);
+  const third = ok(await s.join(9, { invite: id }));
+  assert.deepEqual(third.party.members.map((x) => [x.user_id, x.loadout]), [[7, lead], [8, vega], [9, EMPTY]]);
+  assert.deepEqual(s.shop.reads, [9], 'the joiner alone: the inviter is known');
+});
+
+test('RJ 612: an account deleted while its join reads its loadout: AUTH_INVALID, and no party is made', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  const real = s.shop.getLoadout;
+  let release = null;
+  s.shop.getLoadout = async (uid) => {
+    if (uid === 8) await new Promise((resolve) => { release = resolve; });
+    return real(uid);
+  };
+  const joining = s.join(8, { invite: id });
+  for (let i = 0; i < 200 && !release; i++) await tick();
+  assert.ok(release, 'the join is reading 8\'s loadout');
+  ok(await s.call('DELETE', '/v1/me', { uid: 8, body: { password: 'x' } }));
+  release();
+  const r = await joining;
+  assertError(r, 'AUTH_INVALID');
+  assert.equal(s.reg.parties.size, 0);
+  assert.equal(ok(await s.poll(7)).party, null);
+});
+
+test('RJ 612: an equip over PUT /v1/me/loadout wakes the other members\' held polls with it and moves the version; a refused equip, a poll without party=1 and a player in no party are untouched', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const id = await s.mint(7);
+  ok(await s.join(8, { invite: id }));
+  ok(await s.join(9, { invite: id }));
+  ok(await s.poll(8));
+  const plain = ok(await s.poll(9, ''));
+  const v9 = ok(await s.poll(9)).version;
+  const v7 = ok(await s.poll(7)).version;
+  assert.equal('party' in plain, false);
+  const answers = {};
+  const held = [7, 9].map((uid, i) => s.poll(uid, `?party=1&since=${encodeURIComponent([v7, v9][i])}&wait=25`)
+    .then((r) => { answers[uid] = r; }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(answers, {}, 'held');
+
+  s.shop.unowned.add('frame_arena');
+  const refused = await s.equip(8, 'card_frame', 'frame_arena');
+  assert.deepEqual([refused.body.error.code, refused.body.error.details], ['VALIDATION', { reason: 'not_owned' }]);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(answers, {}, 'a refused equip wakes nobody');
+
+  const e = ok(await s.equip(8, 'ship_decor', 'decor_pennant'));
+  assert.deepEqual(e.loadout, { ...EMPTY, ship_decor: 'decor_pennant' });
+  await Promise.race([Promise.all(held), new Promise((r) => setTimeout(r, 2000))]);
+  assert.deepEqual(Object.keys(answers), ['7', '9'], 'both held polls woke');
+  for (const [uid, was] of [[7, v7], [9, v9]]) {
+    const a = ok(answers[uid]);
+    assert.deepEqual(a.party.members.map((x) => [x.user_id, x.loadout]), [[7, EMPTY], [8, e.loadout], [9, EMPTY]], `user ${uid}`);
+    assert.notEqual(a.version, was);
+  }
+  assert.equal(ok(await s.poll(9, '')).version, plain.version, 'a poll without party=1: the same version');
+
+  ok(await s.equip(10, 'ship_vfx', 'vfx_ion_trail'));
+  assert.equal(s.reg.parties.of(10), null);
+  assert.deepEqual(ok(await s.poll(7)).party.members.map((x) => x.user_id), [7, 8, 9]);
 });
 
 test('party/join {invite}: VALIDATION while invites are off; INVITE_INVALID (unknown, a block); your own; a guest joins by a link, the inviter a guest too', async (t) => {

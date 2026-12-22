@@ -2,7 +2,9 @@
 // RJ 604 stage 1 end to end over the real stores (Wobble Planet specs/friends.md, 2.9): friendships, blocks, invite
 // links and accounts read by POST /v1/party/join from a database built from migrations/; the party in the long-poll
 // (a guest's too); join_party; PARTY_UNAVAILABLE from a real block; away and PARTY_AWAY; KICK; unfriending and an
-// account's delete taking members out, with each party_exit. Runs only with RJ_TEST_DB set (see migrate.db.test.js);
+// account's delete taking members out, with each party_exit. RJ 612: each member's loadout, read at the join through
+// storage/shop.js partyLoadout (as app.js wires it) exactly as GET /v1/users/:id/loadout answers it, and an equip or a
+// clear over PUT /v1/me/loadout waking a mate's held poll. Runs only with RJ_TEST_DB set (see migrate.db.test.js);
 // this file uses its own database, <name>_parties.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,9 +14,12 @@ const { createPublicApp } = require('../src/app');
 const { createRemoteConfig } = require('../src/config/remote');
 const { signSession, verify } = require('../src/auth/tokens');
 const { createSocialHub } = require('../src/social/hub');
+const { openCatalog, SLOTS } = require('../src/contract/shop');
+const { partyLoadout } = require('../src/storage/shop');
 const { SESSION_KEY, JOIN_KEY, FP_A, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
 
 const URL_ENV = process.env.RJ_TEST_DB;
+const CATALOG = openCatalog();
 const skip = URL_ENV ? false : 'RJ_TEST_DB is not set';
 const ctx = {};
 let seq = 0;
@@ -43,7 +48,7 @@ test.before(async () => {
     console[m] = () => {};
     ctx.restore.push(() => { console[m] = orig; });
   }
-  ctx.m = makeRegistry({ logger: quietLogger() });
+  ctx.m = makeRegistry({ logger: quietLogger(), readLoadout: (uid) => partyLoadout(uid, { catalog: CATALOG }) });
   const remote = createRemoteConfig({ env: 'dev', url: null, log: { info() {}, warn() {}, error() {} } });
   remote._set(ctx.m.view);
   ctx.social = createSocialHub({
@@ -56,7 +61,7 @@ test.before(async () => {
   ctx.pub = await new Promise((resolve) => {
     const app = createPublicApp(null, { v1: {
       env: { ...ENV, SESSION_KEY, JOIN_URL_BASE: 'https://join.example.test/dev' }, remote, now: () => ctx.m.clock.t,
-      match: ctx.m.reg, social: ctx.social,
+      match: ctx.m.reg, social: ctx.social, catalog: CATALOG,
     } });
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -170,4 +175,50 @@ test('a party over the real stores: an in-app invite and a link (a guest), the l
   const lv = await poll(lead);
   assert.deepEqual([lv.party, lv.party_exit.reason], [null, 'ended']);
   assert.equal(ctx.m.reg.parties.size, 0);
+});
+
+test('RJ 612: each member\'s loadout over the real stores -- read at the join as GET /v1/users/:id/loadout answers it (a guest\'s too), the leader\'s menu slots; an equip and a clear wake a mate\'s held poll', { skip }, async () => {
+  const [lead, mem] = [await user('lead'), await user('mem')];
+  const guest = await user('guest', { guest: true });
+  const own = async (uid, items) => {
+    await getDB().query('INSERT INTO user_stats (user_id, currency_amount, currency_earned_alltime) VALUES (?, 5000, 5000)', [uid]);
+    for (const [item, price] of items) assert.equal(code(await call('POST', '/v1/shop/purchase', uid, { item_id: item, price })), 'ok');
+  };
+  const equip = async (uid, slot, item) => data(await call('PUT', '/v1/me/loadout', uid, { slot, item_id: item })).loadout;
+  const pub = async (uid) => data(await call('GET', `/v1/users/${uid}/loadout`, uid)).loadout;
+  await own(lead, [['star_blue_giant', 500], ['decor_pennant', 300], ['planets_ringed', 400]]);
+  await own(mem, [['vfx_ion_trail', 400], ['frame_brass', 200]]);
+  await equip(lead, 'menu_star', 'star_blue_giant');
+  await equip(lead, 'ship_decor', 'decor_pennant');
+  await equip(mem, 'ship_vfx', 'vfx_ion_trail');
+
+  await poll(lead);
+  const id = data(await call('POST', '/v1/me/invites', lead)).invite.id;
+  const p = data(await call('POST', '/v1/party/join', mem, { invite: id })).party;
+  assert.deepEqual(p.members.map((m) => [m.user_id, m.loadout]), [[lead, await pub(lead)], [mem, await pub(mem)]]);
+  assert.deepEqual([p.members[0].loadout.menu_star, p.members[0].loadout.ship_decor, p.members[1].loadout.ship_vfx],
+    ['star_blue_giant', 'decor_pennant', 'vfx_ion_trail']);
+  for (const m of p.members) assert.deepEqual(Object.keys(m.loadout), [...SLOTS]);
+  data(await call('POST', '/v1/party/join', guest, { invite: id }));
+  const gv = await poll(guest);
+  assert.deepEqual(gv.party.members.map((m) => m.loadout), [await pub(lead), await pub(mem), await pub(guest)], 'a guest sees and is seen');
+
+  // The leader equips a menu slot and clears a ship slot; the member's held poll wakes each time with it.
+  for (const [slot, item] of [['menu_planets', 'planets_ringed'], ['ship_decor', '']]) {
+    const v = (await poll(mem)).version;
+    const held = call('GET', `/v1/me/social?party=1&since=${encodeURIComponent(v)}&wait=25`, mem);
+    await new Promise((r) => setTimeout(r, 50));
+    const t0 = Date.now();
+    const worn = await equip(lead, slot, item);
+    const woke = data(await held);
+    assert.ok(Date.now() - t0 < 5000, 'woken by the equip, not the wait');
+    assert.notEqual(woke.version, v);
+    assert.deepEqual(woke.party.members[0].loadout, worn);
+    assert.deepEqual(worn, await pub(lead));
+    assert.equal(worn[slot], item);
+  }
+  assert.deepEqual((await poll(guest)).party.members[0].loadout, await pub(lead));
+
+  for (const uid of [guest, mem]) await call('POST', '/v1/party/leave', uid, {});
+  assert.equal(ctx.m.reg.parties.of(lead), null);
 });

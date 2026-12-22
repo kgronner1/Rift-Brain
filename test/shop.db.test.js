@@ -632,7 +632,7 @@ test('a delete landing during a purchase or an equip: AUTH_INVALID, or done befo
   const no = ctx.no;
   await fund(no, 500);
   assert.equal(code(await buy(no, 'frame_brass', 200)), 'ok');
-  const eq = interleaved(/FROM users WHERE user_id = \? LOCK IN SHARE MODE/, () => deleteUser(no.id));
+  const eq = interleaved(/FROM users WHERE user_id = \? FOR UPDATE/, () => deleteUser(no.id));
   const equipped = await shop.equipItem(no.id, 'card_frame', 'frame_brass', { catalog: CATALOG, db: eq.db });
   assert.equal(await eq.state.during, true);
   assert.deepEqual([eq.state.fired, eq.state.doneInHold, equipped.loadout.card_frame], [true, false, 'frame_brass']);
@@ -747,6 +747,35 @@ test('the loadout: equip an owned item, read it back three ways, clear it; each 
   const none = await http(ctx.pub, 'GET', '/v1/users/999999/loadout', { headers: headers(ann.install) });
   assert.deepEqual([none.status, code(none), none.body.error.details], [404, 'VALIDATION', { reason: 'unknown_user' }]);
   assert.deepEqual((await http(ctx.int, 'GET', '/internal/v1/users/999999/loadout', { headers: ctx.lh })).body.data, { user_id: 999999, loadout: EMPTY });
+});
+
+test('RJ 612: two equips of one account at once queue on its users row: the one that answers last answers the whole loadout', { skip }, async () => {
+  const p = await signUp('EquipTwice');
+  await fund(p, 1000);
+  assert.equal(code(await buy(p, 'frame_brass', 200)), 'ok');
+  assert.equal(code(await buy(p, 'vfx_ion_trail', 400)), 'ok');
+
+  // The first is held after its own read of the loadout, before its commit; the second starts there.
+  const answers = [];
+  const note = (r) => { answers.push(r.loadout); return r; };
+  const { db, state } = interleaved(/SELECT slot, item_id FROM user_loadout/,
+    () => shop.equipItem(p.id, 'ship_vfx', 'vfx_ion_trail', { catalog: CATALOG }).then(note));
+  await shop.equipItem(p.id, 'card_frame', 'frame_brass', { catalog: CATALOG, db }).then(note);
+  await state.during;
+  assert.deepEqual([state.fired, state.doneInHold], [true, false], 'the second waits for the first');
+  const both = { ...EMPTY, card_frame: 'frame_brass', ship_vfx: 'vfx_ion_trail' };
+  assert.deepEqual(answers, [{ ...EMPTY, card_frame: 'frame_brass' }, both]);
+  assert.deepEqual(await shop.getLoadout(p.id, { catalog: CATALOG }), both);
+
+  // Unforced: pairs of equips started together, on and off.
+  for (let i = 0; i < 20; i++) {
+    answers.length = 0;
+    const off = i % 2 === 0;
+    await Promise.all([['card_frame', off ? '' : 'frame_brass'], ['ship_vfx', off ? '' : 'vfx_ion_trail']]
+      .map(([slot, item]) => shop.equipItem(p.id, slot, item, { catalog: CATALOG }).then(note)));
+    assert.deepEqual(answers.at(-1), await shop.getLoadout(p.id, { catalog: CATALOG }), `pair ${i}`);
+    assert.deepEqual(answers.at(-1), off ? EMPTY : both, `pair ${i}`);
+  }
 });
 
 test('the loadout is validated at read time: an item gone from the catalog or moved reads "", a slot that is no slot is left out', { skip }, async () => {

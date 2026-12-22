@@ -25,7 +25,7 @@ const { createGuestCull } = require('./guests/cull');
 const { createInviteSweep } = require('./invites/sweep');
 const { createSocialHub } = require('./social/hub');
 const { openCatalog } = require('./contract/shop');
-const { logCatalogOpened, checkCatalogSources } = require('./storage/shop');
+const { logCatalogOpened, checkCatalogSources, partyLoadout } = require('./storage/shop');
 
 // Ensure fatal errors have a dedicated log file outside stdout/stderr.
 const fatalLogDir = path.join(__dirname, '..', 'logs');
@@ -143,17 +143,19 @@ async function main() {
   const remote = createRemoteConfig({ env: env.ENV, url: env.CONFIG_URL });
   await remote.start();
   const config = () => remote.current();
+  // RJ 601: the shop's catalog, opened once and handed to both routers (Wobble Planet specs/shop.md, 2.2). An invalid
+  // file closes the shop, not the brain: its routes answer INTERNAL and the accolade answers carry unlocked_items [].
+  const catalog = openCatalog();
+  logCatalogOpened(catalog);
   const match = createMatchRegistry({
     env,
     manifest: createManifestReader(env.SERVERS_DIR),
     host: createHost({ serversDir: env.SERVERS_DIR, brainUrl: brainUrlFor(env), logDir: env.SERVER_LOGS_DIR }),
     config,
     followWindowMs: env.FOLLOW_WINDOW_SEC * 1000,
+    // RJ 612: what a party member wears in the party view (every slot "" while the shop is closed).
+    readLoadout: (uid) => partyLoadout(uid, { catalog }),
   });
-  // RJ 601: the shop's catalog, opened once and handed to both routers (Wobble Planet specs/shop.md, 2.2). An invalid
-  // file closes the shop, not the brain: its routes answer INTERNAL and the accolade answers carry unlocked_items [].
-  const catalog = openCatalog();
-  logCatalogOpened(catalog);
   // The internal listener first: lobbies that outlived the last brain heartbeat into it from the first moment.
   await listen(createInternalApp({ env, match, config, catalog }), env.INTERNAL_PORT, '127.0.0.1', 'internal');
   match.start();

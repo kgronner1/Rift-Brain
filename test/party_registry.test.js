@@ -16,6 +16,7 @@ const {
 } = require('../src/match/registry');
 const { ONLINE_MS, MAX_MEMBERS, EXIT_MS } = require('../src/match/parties');
 const { defaultView } = require('../src/config/remote');
+const { emptyLoadout } = require('../src/contract/shop');
 const hub = require('../src/social/hub');
 const { createGuestCull } = require('../src/guests/cull');
 const { JOIN_KEY, FP_B, makeRegistry, player, beat } = require('./match_fixture');
@@ -141,7 +142,9 @@ test('joinParty: {party: null} until the inviter\'s app polls with party=1; then
   assert.match(r.party, /^[0-9a-f]{16}$/);
   const v = view(m, b.uid);
   assert.deepEqual([v.id, v.leader, slots(m, b.uid)], [r.party, a.uid, [[a.uid, 1], [b.uid, 2]]]);
-  assert.deepEqual(v.members[0], { user_id: a.uid, username: a.uname, slot: 1, guest: false, with_leader: false, away: false });
+  assert.deepEqual(v.members[0], {
+    user_id: a.uid, username: a.uname, slot: 1, guest: false, with_leader: false, away: false, loadout: emptyLoadout(),
+  }, 'RJ 612: with no readLoadout, the base look');
   assert.equal('lobby' in v || 'call' in v, false, 'no seat: no lobby, no call');
   assert.deepEqual(view(m, a.uid).members, v.members, 'every member sees the same party');
 

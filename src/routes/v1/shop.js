@@ -20,6 +20,8 @@
 //   equip, or \"\" for none." {reason: bad_request}; RATE_LIMITED past LOADOUTS_PER_HOUR (shop-loadout-uid); then the
 //   equip (storage equipItem), whose transaction is the live-account check: AUTH_INVALID, or VALIDATION {reason:
 //   unknown_item | wrong_slot | not_owned} with what was equipped left standing (as PUT /v1/me/player-card, RJ 547).
+//   RJ 612: an equip that succeeds is what the caller wears in their party's view (match.noteLoadout, with the answer's
+//   loadout), which wakes every member's held party poll; nothing for a caller in no party, or with no registry.
 // GET /v1/users/:id/loadout: VALIDATION "That player id isn't valid." (requireUserId, no details); VALIDATION 404
 //   "That player doesn't exist." {reason: unknown_user}; else ok. Public like the player card, guests' included.
 
@@ -48,9 +50,10 @@ function isItemId(v) {
 }
 
 // accounts: {userExists} (storage/users.js); shop: {getShopView, purchaseItem, equipItem, getLoadout, reconcileUnlocks}
-// (storage/shop.js); catalog: the one handle (contract/shop.js openCatalog). Tests pass their own.
+// (storage/shop.js); catalog: the one handle (contract/shop.js openCatalog). Tests pass their own. match (RJ 612): the
+// registry (noteLoadout), or null.
 function registerShopRoutes(router, {
-  requireSession, limiter, rateLimited, accounts = storage, shop = storage, catalog = openCatalog(),
+  requireSession, limiter, rateLimited, accounts = storage, shop = storage, catalog = openCatalog(), match = null,
 }) {
   const shopOpen = (req, res, next) => {
     if (!catalog.open) fail('INTERNAL');
@@ -95,6 +98,7 @@ function registerShopRoutes(router, {
     const r = await shop.equipItem(uid, slot, itemId, { catalog });
     if (r.refused === 'gone') fail('AUTH_INVALID');
     if (r.refused) fail('VALIDATION', { message: EQUIP_REFUSALS[r.refused], details: { reason: r.refused } });
+    if (match && typeof match.noteLoadout === 'function') match.noteLoadout(uid, r.loadout);
     sendOk(res, { loadout: r.loadout });
   }));
 
