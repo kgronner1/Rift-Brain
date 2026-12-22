@@ -1034,6 +1034,9 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   `ref` (the lobby the client left), nothing happens unless the party is still in that lobby: a return sent again late
   never takes the party out of a newer one. A lead that passes keeps the party where it is: the new leader's own seats
   in other lobbies are `parted` when they hold a seat in the party's.
+- **For the game server (RJ 622):** `GET /internal/v1/users/:id/party` -> `{user_id, party_user_ids}`, the others in the
+  account's party, ascending; `[]` in none. Read for each account as a match starts: a match that ends because only
+  party mates left it has no result (nothing reported here). A game server that gets no answer reports as before.
 - **The view:** `GET /v1/me/social?party=1` (exactly `1`) marks the app as one with parties for 600 s and adds `party`,
   `null` outside one: `{id, leader, members: [{user_id, username, slot, presence, guest, with_leader, away, loadout}],
   lobby?: {ref, kind, state, players, bots, max, access, free}, call?: {ref, expires_in}}`, members by slot. `presence`
