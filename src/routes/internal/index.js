@@ -34,6 +34,10 @@
 //   GET  /internal/v1/users/:id/mutes       -> {user_id, muted_user_ids}: every account with a mute or block row either
 //     way with this one (RJ 496; Wobble Planet specs/friends.md, 2.5), ascending; a deleted account answers []. The game
 //     server reads it as each account takes a seat and refuses an emote between a pair named here.
+//   GET  /internal/v1/users/:id/party       -> {user_id, party_user_ids}: the others in this account's party (RJ 622;
+//     Wobble Planet specs/friends.md, 2.9), ascending; [] in no party, with parties off, or for no such account. No
+//     seat check. The game server reads it for each account as a match starts: a match that ends because only party
+//     mates left it has no result.
 // Every response is spec 4.2's envelope. A bad or missing lobby key is AUTH_REQUIRED (401). The lobby key is never
 // logged.
 
@@ -195,6 +199,12 @@ function createInternalRouter({ env, match, config = () => ({ messages: {} }), s
   router.get('/users/:id/mutes', route(async (req, res) => {
     const userId = requireUserId(req.params.id);
     sendOk(res, { user_id: userId, muted_user_ids: await store.mutedUserIds(userId) });
+  }));
+
+  router.get('/users/:id/party', route(async (req, res) => {
+    const userId = requireUserId(req.params.id);
+    const mates = (match.partyMates(userId) || []).filter((uid) => uid !== userId);
+    sendOk(res, { user_id: userId, party_user_ids: mates.sort((a, b) => a - b) });
   }));
 
   router.use((req, res, next) => next(new ApiError('VALIDATION', { message: "This request isn't supported.", status: 404 })));

@@ -161,6 +161,30 @@ test('reads: accolades (0 is the global earn rates) and the player card', async 
   assert.equal((await s.call('GET', '/nope', { lobby: id })).status, 404);
 });
 
+test('RJ 622: GET /users/:id/party lists the others in the account\'s party, as it is now; none outside one', async (t) => {
+  const s = await start(t);
+  const id = 'e'.repeat(24);
+  const [a, b, c, d] = [player(), player(), player(), player()];
+  const join = (p, inviter) => s.reg.joinParty({
+    uid: p.uid, uname: p.uname, guest: false, inviter: { uid: inviter.uid, uname: inviter.uname }, via: 'link', wire: p.wire, fp: p.fp,
+  });
+  const partyOf = async (uid) => (await s.call('GET', `/users/${uid}/party`, { lobby: id })).body.data;
+  for (const p of [a, b, c]) s.reg.notePoll(p.uid, { wire: p.wire, fp: p.fp, party: true, uname: p.uname, guest: false });
+  assert.deepEqual(await partyOf(a.uid), { user_id: a.uid, party_user_ids: [] }, 'in no party');
+  assert.equal((await join(c, a)).result, 'ok');
+  assert.equal((await join(b, a)).result, 'ok');
+  assert.deepEqual(await partyOf(a.uid), { user_id: a.uid, party_user_ids: [b.uid, c.uid] }, 'ascending, whatever order they joined in');
+  assert.deepEqual(await partyOf(c.uid), { user_id: c.uid, party_user_ids: [a.uid, b.uid] });
+  assert.deepEqual(await partyOf(d.uid), { user_id: d.uid, party_user_ids: [] });
+  await s.reg.leaveParty(a.uid);
+  assert.deepEqual(await partyOf(a.uid), { user_id: a.uid, party_user_ids: [] }, 'a leader who left');
+  assert.deepEqual(await partyOf(b.uid), { user_id: b.uid, party_user_ids: [c.uid] });
+
+  assert.equal((await s.call('GET', '/users/x/party', { lobby: id })).body.error.code, 'VALIDATION');
+  assert.equal((await s.call('GET', '/users/0/party', { lobby: id })).body.error.code, 'VALIDATION', 'nobody is in no party');
+  assert.equal((await s.call('GET', `/users/${b.uid}/party`, { lobby: id, key: '00'.repeat(32) })).status, 401);
+});
+
 test('a brain restart: the new brain verifies and adopts a lobby it never spawned, with its seats', async (t) => {
   const host = fakeHost();
   const clock = { t: Date.UTC(2026, 9, 8, 15, 0, 0) };
