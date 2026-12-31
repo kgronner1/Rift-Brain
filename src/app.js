@@ -167,19 +167,9 @@ async function main() {
   match.start();
   const admission = createAdmission({ env, config });
   admission.start();
-  // RJ 496: the social long-poll, presence and in-app invites, in memory; presence follows the registry's seats. RJ 604:
-  // and each member's view of their party, which follows the registry's parties.
-  // RJ 497: and the pushes its invites are due.
-  const push = startPush(env, config);
-  const social = createSocialHub({
-    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyExitOf: match.partyExitOf,
-    partyMates: match.partyMates, push,
-  });
-  push.onDropped(social.pushChanged);
-  match.onPresence(social.presenceChanged);
-  match.onParty(social.partyChanged);
+  const { app, social } = createPublicSide({ env, remote, config, match, admission, catalog });
   social.start();
-  const server = await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, push, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  const server = await listen(app, env.PUBLIC_PORT, env.BIND_HOST, 'public');
   startPartyRoom(server, { env, config, match });
   // RJ 601: each accolade item's key against the two accolade tables; never throws, and closes nothing (such an item
   // stays locked). Not awaited: the rest of the boot does not wait on it.
@@ -193,6 +183,22 @@ async function main() {
     log.info(`[invites] links are ${env.JOIN_URL_BASE}/<id>; the lookup's CORS allows ${env.JOIN_PAGE_ORIGINS.join(', ') || 'no origin'}; a follow waits ${env.FOLLOW_WINDOW_SEC} s`);
   }
   else log.warn(`[invites] JOIN_URL_BASE is not set for ENV=${env.ENV}: POST /v1/me/invites answers INTERNAL`);
+}
+
+// What a new environment's public listener serves, as main() runs it: the /v1 app, and behind it the social hub (RJ 496:
+// the long-poll, presence and in-app invites, in memory; presence follows the registry's seats. RJ 604: and each
+// member's view of their party, which follows the registry's parties) with the pushes its invites are due (RJ 497).
+// stubs: {push, hub, v1}, what a test gives createPush(), createSocialHub() and the /v1 router of its own.
+function createPublicSide({ env, remote, config, match, admission, catalog }, stubs = {}) {
+  const push = startPush(env, config, stubs.push);
+  const social = createSocialHub({
+    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyExitOf: match.partyExitOf,
+    partyMates: match.partyMates, push, ...stubs.hub,
+  });
+  push.onDropped(social.pushChanged);
+  match.onPresence(social.presenceChanged);
+  match.onParty(social.partyChanged);
+  return { app: createPublicApp(null, { v1: { env, remote, match, admission, social, push, catalog, ...stubs.v1 } }), social };
 }
 
 // RJ 497: push notifications (src/push/): a sender for each provider whose key the .env names and that reads. Anything
@@ -259,4 +265,6 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { createPublicApp, createInternalApp, startPush, startPartyRoom, closeRoomOnSignal, main };
+module.exports = {
+  createPublicApp, createInternalApp, createPublicSide, startPush, startPartyRoom, closeRoomOnSignal, main,
+};

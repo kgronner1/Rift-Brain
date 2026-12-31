@@ -187,6 +187,28 @@ test('POST /v1/me/push/off: no session, any flag, always ok; VALIDATION for no c
   assert.deepEqual(ok(await s.call('POST', '/v1/session/revoke', { body })), {}, 'the revoke has a bucket of its own');
 });
 
+test('a friend\'s held poll says so at once: a registration, notifications off, an address that moves to another account', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 9);
+  const b = { credential: s.cred(s.phone8), provider: 'fcm', address: FID };
+  const phone9 = s.store.addPhone(9);
+  for (const [what, act, want] of [
+    ['a registration', () => s.register(8, b), [8]],
+    ['off', () => s.off({ credential: b.credential }), []],
+    ['on again', () => s.register(8, b), [8]],
+    ['the address moves', () => s.register(9, { ...b, credential: s.cred(phone9) }), [9]],
+  ]) {
+    const v = ok(await s.poll(7));
+    let answered = null;
+    const held = s.poll(7, `?since=${encodeURIComponent(v.version)}&wait=25`).then((r) => { answered = r; });
+    await until('the poll is held', () => s.social.held.has(7));
+    ok(await act());
+    await until(`the poll is answered: ${what}`, () => answered);
+    await held;
+    assert.deepEqual(ok(answered).friends.filter((f) => f.notify).map((f) => f.user_id), want, what);
+  }
+});
+
 test('a logout: the address goes with the credential, and a friend\'s held poll says so', async (t) => {
   const s = await start(t);
   const body = { credential: s.cred(s.phone8) };
