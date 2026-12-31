@@ -11,6 +11,8 @@ infra/cfn/rj-edge.yaml      us-east-1: ACM certificate, S3 bucket (private, vers
 infra/cfn/rj-box.yaml       us-west-1: security group rj-public, A records api / api-dev / play
 infra/deploy_stacks.sh      plan (default) | --changeset | --apply; then attaches rj-public to the box
 infra/provision_box.sh      the Mac side: copies infra/box/ to the box and runs it over SSH
+infra/push_keys.sh          the Mac side: puts an environment's push keys on the box (RJ 497), plan by default;
+                            infra/box/push_keys.sh is the box side
 infra/box/provision.sh      the box side: Caddy, /opt/rj/<env>, .env, database, pm2 (plan by default)
 infra/box/*.caddy*, caddy.service   Caddy's config and unit, as provision.sh installs them
 infra/box/rj-logrotate.*            the brain logs' rotation rule (a template) and its hourly unit + timer (RJ 505)
@@ -213,6 +215,24 @@ handles in Docker on the box's release.
 |---|---|---|---|
 | 1 | `bash infra/provision_box.sh --env dev` | nothing (plan: what the rule covers, the rule and both units to write, the timer to enable) | -- |
 | 2 | `bash infra/provision_box.sh --env dev --apply` | logrotate if missing; `/etc/rj-logrotate.conf`, `rj-logrotate.service` + `.timer`, the timer enabled; one run, which records every log and rotates none under 20 MB. As every deploy, it also moves dev's brain to that commit | "Undo", step 6 |
+
+## Push keys (RJ 497)
+
+The keys a brain sends notifications with: the Firebase service account's JSON (Android) and Apple's .p8 (iOS). They are
+in no repo, no config document and no chat; keep the Mac's copies in `~/.config/rift-jumpers/`.
+
+| # | Command | Changes | Undo |
+|---|---|---|---|
+| 1 | `bash infra/push_keys.sh --env dev --fcm <key.json>` | nothing (plan: the file, the `.env` names, the restart) | -- |
+| 2 | `bash infra/push_keys.sh --env dev --fcm <key.json> --apply` | `/opt/rj/dev/keys/fcm.json` (600, in a 700 directory, the brain's user's); `FCM_KEY_FILE` in the brain's `.env`; restarts **`rift-brain-dev` alone**, if it runs code with `src/push/`, and shows its `[push]` lines | below |
+
+iOS's is `--apns <AuthKey.p8> --apns-key-id <id> --apns-team-id <id>`, with `--fcm` or alone; a provider not named is left
+as it is. The same command with a new key replaces the old one, and with the same key changes nothing. The key is checked
+on the Mac first, as the brain will read it, and travels over SSH's stdin. Nothing is sent to anyone until `flags.push`
+is on in the config document as well.
+
+**Undo:** `flags.push` off stops every push. To take a key off the box, delete the file under `/opt/rj/<env>/keys/` and its
+lines from `/opt/rj/<env>/brain/.env`, then `pm2 restart rift-brain-<env>`; revoke it at Google or Apple if it leaked.
 
 ## Undo
 

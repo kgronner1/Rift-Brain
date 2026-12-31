@@ -30,7 +30,8 @@ matchmaking, the admission queue, and the internal API that game servers report 
 - `src/routes/v1/` is the public API. `src/routes/internal/` is what game servers call; it runs on a second,
   127.0.0.1-only listener. `src/routes/legacy/` holds the old routes.
 - `src/auth/` holds tokens and credentials. `src/admission/` is the login queue. `src/match/` holds lobbies, the
-  registry, spawning, the per-protocol manifest and adoption. `src/storage/` has one file per table.
+  registry, spawning, the per-protocol manifest and adoption. `src/social/` holds the friends' long-poll and the party
+  room; `src/push/` sends their invites' notifications. `src/storage/` has one file per table.
 - `migrations/` (`npm run migrate`; it refuses `rift_brain`). `config/` holds the remote config sources.
   `ops/config/` publishes them. `ops/drills/` holds the release drills, the swarm and capacity. `ops/db/` holds the
   dev scrub. `infra/` holds CloudFormation, provisioning and Caddy.
