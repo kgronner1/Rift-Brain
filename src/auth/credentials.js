@@ -3,6 +3,7 @@
 // keeps only SHA-256(token), one user_credentials row per device, revocable (migrations/0002_hardening.sql).
 
 const crypto = require('crypto');
+const { executeAgain } = require('../db');
 
 const PLATFORM_MAX = 16;
 const INSTALL_MAX = 64;
@@ -55,11 +56,14 @@ async function findUserByCredential(db, { userId, token }) {
   return { user_id: Number(rows[0].user_id), username: rows[0].username, guest: Number(rows[0].is_guest) === 1 };
 }
 
-// Logging out (RJ 506): sets revoked_at on the credential whose token and user both match, if it is still live.
-// Returns whether a row changed; the route answers the same either way.
+// Logging out (RJ 506): sets revoked_at on the credential whose token and user both match, if it is still live, and in
+// the same statement forgets its phone's push address (RJ 497, storage/push.js), so a revoked row never keeps one.
+// Returns whether a row changed; the route answers the same either way. A registration moving addresses between the same
+// rows can deadlock with it, so it runs again if it was the one that lost.
 async function revokeCredential(db, { userId, token }) {
-  const [r] = await db.execute(
-    'UPDATE user_credentials SET revoked_at = NOW() WHERE token_hash = ? AND user_id = ? AND revoked_at IS NULL',
+  const [r] = await executeAgain(db,
+    `UPDATE user_credentials SET revoked_at = NOW(), push_provider = NULL, push_address = NULL, push_at = NULL
+      WHERE token_hash = ? AND user_id = ? AND revoked_at IS NULL`,
     [hashCredentialToken(token), userId],
   );
   return Number(r.affectedRows) === 1;
