@@ -113,10 +113,15 @@ function createFcm({ key, url = DEFAULT_URL, now = () => Date.now(), timeoutMs =
     return { outcome: r.status === 429 ? 'quota' : 'busy', code, afterMs: retryAfterMs(r.headers, now()) };
   }
 
-  // One notification: {address, title, body, invite, tag, expiresAt (ms)}. Resolves an outcome.
-  async function send({ address, title, body, invite, tag, expiresAt }) {
+  // What a send needs first, which may take as long as a request does: {access}, or the outcome of not getting it. Apart
+  // from send(), so that the caller looks again between the two.
+  async function ready() {
     const t = await accessToken();
-    if (!t.value) return t;
+    return t.value ? { access: t.value } : t;
+  }
+
+  // One notification: {access (ready()'s), address, title, body, invite, tag, expiresAt (ms)}. Resolves an outcome.
+  async function send({ access, address, title, body, invite, tag, expiresAt }) {
     const message = {
       fid: address,
       notification: { title, body },
@@ -127,7 +132,7 @@ function createFcm({ key, url = DEFAULT_URL, now = () => Date.now(), timeoutMs =
       },
     };
     const r = await request(`${url}/v1/projects/${encodeURIComponent(key.projectId)}/messages:send`, {
-      headers: { Authorization: `Bearer ${t.value}`, 'Content-Type': 'application/json' }, timeoutMs,
+      headers: { Authorization: `Bearer ${access}`, 'Content-Type': 'application/json' }, timeoutMs,
       body: JSON.stringify({ message }),
     });
     if (!r) return { outcome: 'broken' };
@@ -142,7 +147,7 @@ function createFcm({ key, url = DEFAULT_URL, now = () => Date.now(), timeoutMs =
     return { outcome: 'failed', code: shown };
   }
 
-  return { send };
+  return { ready, send };
 }
 
 module.exports = { createFcm, retryAfterMs, DEFAULT_URL, SCOPE, CHANNEL_ID, TOKEN_SPARE_MS };

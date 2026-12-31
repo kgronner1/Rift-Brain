@@ -5,10 +5,11 @@
 //
 // - A provider is on while the brain has its key (config/env.js), flags.push is true and flags.friends is true.
 // - deliver() returns at once, and nothing it does changes the invite: the inviter was answered before it was called,
-//   and a push that fails is only logged. Before every send, the first included, it looks again: the phone is still
-//   registered with that address, the friend has not muted (or blocked) the inviter, the provider is still on, and the
-//   invite still stands, unseen by the friend's app (invite.live()). Muting is looked at here and nowhere else, so the
-//   hub cannot tell a muted push from one that went, and neither can the inviter.
+//   and a push that fails is only logged. Before every send, the first included, and after the sender's sign-in, which
+//   may take 10 s, it looks again: the phone is still registered with that address, the friend has not muted (or
+//   blocked) the inviter, the provider is still on, and the invite still stands, unseen by the friend's app
+//   (invite.live()). Muting is looked at here and nowhere else, so the hub cannot tell a muted push from one that went,
+//   and neither can the inviter.
 // - What each answer does (an outcome, from the sender):
 //     sent     done
 //     dead     the address goes (storage dropPushAddress), and the account's friends' views look again (onDropped)
@@ -54,8 +55,9 @@ function createTagger(keyHex) {
   return (from, to) => crypto.createHmac('sha256', key).update(`${from}>${to}`).digest('base64url');
 }
 
-// config: () => the remote config view. senders: {fcm?, apns?}, one per provider this brain has a key for. tagOf:
-// (from, to) -> the tag. store: storage/push.js (pushProviders, pushPhones, dropPushAddress). random: 0..1, the jitter.
+// config: () => the remote config view. senders: {fcm?, apns?}, one per provider this brain has a key for: {send, ready?
+// (a sign-in, whose `access` send() is given)}. tagOf: (from, to) -> the tag. store: storage/push.js (pushProviders,
+// pushPhones, dropPushAddress). random: 0..1, the jitter.
 function createPush({
   config, senders = {}, tagOf = null, store = pushStorage, now = () => Date.now(), timers = REAL_TIMERS,
   random = Math.random, logger = log,
@@ -98,15 +100,28 @@ function createPush({
     return phones.some((p) => p.credential === phone.credential && p.provider === phone.provider && p.address === phone.address);
   }
 
-  async function sendOnce(phone, invite, expiresAt) {
+  // What a sender's step answers; one that throws has failed.
+  async function answerOf(step) {
     try {
-      return await senders[phone.provider].send({
-        address: phone.address, title: invite.fromName, body: BODY, invite: invite.id, tag: tagOf(invite.from, invite.to),
-        expiresAt,
-      });
+      return await step();
     } catch (e) {
       return { outcome: 'failed', code: String((e && e.code) || (e && e.name) || 'error') };
     }
+  }
+
+  // One try: the sign-in, if that sender has one, then the look, then the send with nothing to wait for between them.
+  // Resolves an outcome, or null when the push may not go any more.
+  async function sendOnce(phone, invite) {
+    const sender = senders[phone.provider];
+    const signedIn = sender.ready ? await answerOf(() => sender.ready()) : {};
+    if (signedIn.outcome) return signedIn;
+    if (!(await still(phone, invite))) return null;
+    const live = invite.live();
+    if (!live) return null;
+    return answerOf(() => sender.send({
+      access: signedIn.access, address: phone.address, title: invite.fromName, body: BODY, invite: invite.id,
+      tag: tagOf(invite.from, invite.to), expiresAt: live.expiresAt,
+    }));
   }
 
   async function drop(phone, uid, deadAt) {
@@ -121,11 +136,9 @@ function createPush({
     const who = `[push] user ${invite.to} ${phone.provider}:`;
     const tries = { busy: 0, quota: 0, broken: 0 };
     const most = { busy: BUSY_TRIES, quota: 1, broken: 1 };
-    for (let first = true; ; first = false) {
-      if (!first && !(await still(phone, invite))) return;
-      const live = invite.live();
-      if (!live) return;
-      const r = await sendOnce(phone, invite, live.expiresAt);
+    for (;;) {
+      const r = await sendOnce(phone, invite);
+      if (!r) return;
       if (r.outcome === 'sent') {
         logger.info(`${who} sent`);
         return;

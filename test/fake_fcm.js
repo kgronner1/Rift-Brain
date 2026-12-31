@@ -16,8 +16,9 @@
 // While it runs:
 //   curl -d '{"status": 404, "code": "UNREGISTERED"}' http://127.0.0.1:9099/_answer
 //     the next message is answered so. "times": how many are (default 1; "always": until the next /_answer);
-//     "retry_after": the Retry-After header; {"break": true}: the connection is cut with no answer; {"status": 200}:
-//     back to normal. "on": "token" answers the token endpoint so instead of a message
+//     "retry_after": the Retry-After header; {"break": true}: the connection is cut with no answer; {"hang": true}: no
+//     answer at all, the connection left open; {"status": 200}: back to normal. "on": "token" answers the token
+//     endpoint so instead of a message
 //   curl http://127.0.0.1:9099/_messages     every message so far, as in the file, as one JSON array
 //   curl -X POST http://127.0.0.1:9099/_expire     every access token it gave stops working (401)
 
@@ -49,7 +50,8 @@ function messageProblem(body) {
 }
 
 // port: 0 for any. now: the clock the JWT's times are checked against. Resolves {url, port, key (the service account's
-// JSON), messages, tokensAsked, answer(how), expireTokens(), close()}.
+// JSON), messages, tokensAsked, answer(how), expireTokens(), close()}. answer({on: 'token', until: a promise}), here
+// alone: the token is given once that resolves.
 async function startFakeFcm({ port = 0, keyOut = null, record = null, now = () => Date.now(), projectId = 'fake-project' } = {}) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const messages = [];
@@ -111,13 +113,15 @@ async function startFakeFcm({ port = 0, keyOut = null, record = null, now = () =
       if (req.method === 'POST' && req.url === '/token') {
         seen.tokensAsked++;
         const p = plannedFor('token');
+        if (p && p.hang) return undefined;
         if (p && p.break) return req.socket.destroy();
-        if (p) return send(p.status, { error: p.code || 'internal_failure' }, retryHeader(p));
+        if (p && p.status) return send(p.status, { error: p.code || 'internal_failure' }, retryHeader(p));
         const wrong = assertionProblem(new URLSearchParams(body));
         if (wrong) return send(400, { error: wrong, error_description: 'Invalid JWT.' });
         const value = `fake-access-${crypto.randomBytes(12).toString('hex')}`;
         tokens.add(value);
-        return send(200, { access_token: value, expires_in: 3599, token_type: 'Bearer' });
+        const give = () => send(200, { access_token: value, expires_in: 3599, token_type: 'Bearer' });
+        return p && p.until ? p.until.then(give) : give();
       }
 
       if (req.method !== 'POST' || req.url !== `/v1/projects/${projectId}/messages:send`) return refuse(404, null, 'no such route');
@@ -142,6 +146,7 @@ async function startFakeFcm({ port = 0, keyOut = null, record = null, now = () =
         return refuse(400, 'INVALID_ARGUMENT', `Invalid value at ${wrong}`);
       }
       const p = plannedFor('message');
+      if (p && p.hang) return note(0, 'hung');
       if (p && p.break) {
         note(0, 'broken');
         return req.socket.destroy();

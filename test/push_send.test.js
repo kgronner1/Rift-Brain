@@ -261,6 +261,20 @@ test('a connection that breaks, or never answers: once more, on a new one', asyn
   assert.deepEqual(r.timers.waits, []);
 });
 
+test('FCM, or its sign-in, that never answers: given up on after the timeout, and once more', async (t) => {
+  const r = await rig(t);
+  r.store.addPhone(TO, 'fcm', FID);
+  r.fcm.answer({ on: 'token', hang: true });
+  await finish(r, r.push.deliver(r.invite));
+  assert.deepEqual([r.fcm.tokensAsked, r.fcm.messages.map((m) => m.status)], [2, [200]]);
+  assert.deepEqual(r.logger.lines, ['warn [push] user 8 fcm: no answer, once more now', 'info [push] user 8 fcm: sent']);
+
+  r.fcm.answer({ hang: true, times: 'always' });
+  await finish(r, r.push.deliver(r.invite));
+  assert.deepEqual(r.fcm.messages.map((m) => m.status), [200, 0, 0]);
+  assert.equal(r.logger.lines.at(-1), 'warn [push] user 8 fcm: given up, no answer');
+});
+
 test('APNs: a connection the server is done with, or an idle one, is replaced without costing a push', async (t) => {
   const r = await rig(t);
   r.store.addPhone(TO, 'apns', DEVICE);
@@ -335,24 +349,57 @@ test('the access token: kept until 5 min before it expires, asked for again afte
   assert.deepEqual([p.address, r.fcm.messages.length], [FID, before + 3]);
 });
 
-test('a retry looks again first: the invite gone or heard, a mute, the address off or replaced, the flag off', async (t) => {
+test('every send looks again first, once signed in: the invite gone or heard, a mute, a logout, the address off or replaced, the flag off', async (t) => {
   const changes = {
     'the invite is no longer live': (r) => { r.invite.live = () => null; },
     'the friend muted the inviter': (r) => { r.friends.blocks.set(`${TO}>${FROM}`, { kind: 'mute' }); },
+    'the friend blocked the inviter': (r) => { r.friends.blocks.set(`${TO}>${FROM}`, { kind: 'block' }); },
     'notifications went off': (r) => { Object.assign(r.store.phones[0], { provider: null, address: null }); },
     'another address': (r) => { r.store.phones[0].address = 'another'; },
     'the credential was revoked': (r) => { r.store.revoke({ userId: TO, token: r.store.phones[0].token }); },
     'the flag went off': (r) => { r.view.flags = { push: false, friends: true }; },
   };
-  for (const [what, change] of Object.entries({ nothing: () => {}, ...changes })) {
-    const r = await rig(t);
-    r.store.addPhone(TO, 'fcm', FID);
-    r.fcm.answer({ status: 503, code: 'UNAVAILABLE' });
-    const p = r.push.deliver(r.invite);
-    while (!r.timers.pending.size) await new Promise((resolve) => setTimeout(resolve, 5));
-    change(r);
-    await finish(r, p);
-    assert.equal(r.fcm.messages.length, what === 'nothing' ? 2 : 1, what);
+  const until = async (fn) => { while (!fn()) await new Promise((resolve) => setTimeout(resolve, 5)); };
+  // Each starts a push and stops while it waits: {p, go (ends the wait), before (the messages by then)}.
+  const waits = {
+    'the first send, for its sign-in': async (r) => {
+      let go;
+      r.fcm.answer({ on: 'token', until: new Promise((resolve) => { go = resolve; }) });
+      const p = r.push.deliver(r.invite);
+      await until(() => r.fcm.tokensAsked === 1);
+      return { p, go, before: 0 };
+    },
+    'a retry, for its time': async (r) => {
+      r.fcm.answer({ status: 503, code: 'UNAVAILABLE' });
+      const p = r.push.deliver(r.invite);
+      await until(() => r.timers.pending.size);
+      return { p, go() {}, before: 1 };
+    },
+    'a retry, for its sign-in': async (r) => {
+      r.invite.expiresAt += 3600 * 1000;
+      await finish(r, r.push.deliver(r.invite));
+      r.clock.t += (3599 - 301) * 1000;
+      r.fcm.answer({ status: 503, code: 'UNAVAILABLE', retry_after: 10 });
+      const p = r.push.deliver(r.invite);
+      await until(() => r.timers.pending.size);
+      let go;
+      r.fcm.answer({ on: 'token', until: new Promise((resolve) => { go = resolve; }) });
+      await r.timers.advance(10 * 1000);
+      await until(() => r.fcm.tokensAsked === 2);
+      return { p, go, before: 2 };
+    },
+  };
+  for (const [when, wait] of Object.entries(waits)) {
+    for (const [what, change] of Object.entries({ nothing: () => {}, ...changes })) {
+      const r = await rig(t);
+      r.store.addPhone(TO, 'fcm', FID);
+      const { p, go, before } = await wait(r);
+      assert.equal(r.fcm.messages.length, before, when);
+      change(r);
+      go();
+      await finish(r, p);
+      assert.equal(r.fcm.messages.length, before + (what === 'nothing' ? 1 : 0), `${when}: ${what}`);
+    }
   }
 });
 
