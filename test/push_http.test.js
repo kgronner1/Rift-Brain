@@ -240,8 +240,12 @@ test('the inviter is answered before the push is looked at; a push that fails ch
     await gate;
     return read(...a);
   };
-  const a = ok(await s.invite(7, 8)).invite;
+  const answered = s.invite(7, 8);
+  const late = setTimeout(release, 2000);
+  await answered;
+  clearTimeout(late);
   assert.equal(looked, 1, 'answered while the push waits');
+  const a = ok(await answered).invite;
   release();
   await until('the failure is logged', () => s.lines.some((l) => l.includes('[push] user 8 fcm: failed')));
   assert.deepEqual(ok(await s.poll(8)).invites.map((i) => [i.id, i.expires_in]), [[a.id, 600]]);
