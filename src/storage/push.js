@@ -14,7 +14,6 @@
 const { getDB, executeAgain } = require('../db');
 const { hashCredentialToken } = require('../auth/credentials');
 
-const PROVIDERS = Object.freeze(['fcm', 'apns']);
 const TRIES = 5;
 
 function sqlTime(ms) {
@@ -118,6 +117,4 @@ async function dropPushAddress({ credential, provider, address, deadAt = null },
   return Number(r.affectedRows) === 1;
 }
 
-module.exports = {
-  PUSH_PROVIDERS: PROVIDERS, setPushAddress, clearPushAddress, pushProviders, pushPhones, dropPushAddress,
-};
+module.exports = { setPushAddress, clearPushAddress, pushProviders, pushPhones, dropPushAddress };
