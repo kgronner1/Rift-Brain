@@ -998,10 +998,10 @@ has a provider's key. Choices the contract leaves open are marked `(gap-fill)` i
 - **A mute is told to nobody.** An invite to a friend who muted the inviter runs every rule above as if its push had
   gone; only the last look before sending finds the mute, after the answer. Keep it so: nothing in the hub, the route or
   an answer may read a mute. `test/push_invites.test.js` compares whole transcripts, muted and not.
-- **Sending** (`src/push/index.js`): to every phone of the account, looking again before each try (the invite live and
-  unseen, no mute, the address still there, the flag on). What each answer does is the table in `specs/push.md` 2.4: a
-  dead address is deleted; FCM's 500, 503 and 429 and a broken connection are tried again; anything else is an error in
-  the log and the address stays. Google's sign-in follows the same rows as FCM.
+- **Sending** (`src/push/index.js`): to every phone of the account, looking again before each try, once signed in (the
+  invite live and unseen, no mute, the address still there, the flag on). What each answer does is the table in
+  `specs/push.md` 2.4: a dead address is deleted; FCM's 500, 503 and 429 and a broken connection are tried again;
+  anything else is an error in the log and the address stays. Google's sign-in follows the same rows as FCM.
 - **The log:** `[push] user <id> <provider>: <outcome>`, one line a send; at boot `[push] keys for ...`, or one warning
   for a provider that is half set or whose key does not read. Never an address, an inviter's name or a key.
 - **The keys:** `FCM_KEY_FILE`; `APNS_KEY_FILE`, `APNS_KEY_ID`, `APNS_TEAM_ID` (`.env.example`). `infra/push_keys.sh` puts
