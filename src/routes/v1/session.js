@@ -16,6 +16,8 @@
 //   - ok {} whether the credential was live, already revoked, unknown, or names another user: the answer says nothing
 //     about which. VALIDATION for one that cannot be read (as the restore); RATE_LIMITED per credential
 //     (restore_per_min_credential, in a bucket of its own). No admission; not a multiplayer route.
+//   - RJ 497: the revoke takes the phone's push address with it, in the same statement, and its friends' views look
+//     again (social, the hub's pushChanged).
 //   - Not DELETE /v1/session: what is revoked is the credential, and the session it would name is stateless.
 // credentials: { revoke({userId, token}) -> bool } (auth/credentials.js's revokeCredential); tests pass their own.
 
@@ -43,7 +45,7 @@ function readCredential(c) {
 }
 
 function registerSessionRoutes(router, deps) {
-  const { env, config, limiter, now, rateLimited, admission, credentials = DATABASE_CREDENTIALS } = deps;
+  const { env, config, limiter, now, rateLimited, admission, social, credentials = DATABASE_CREDENTIALS } = deps;
 
   function sessionFor(user) {
     const s = signSession({ uid: user.user_id, env: env.ENV, nowSec: nowSecFrom(now()), keyHex: env.SESSION_KEY });
@@ -97,9 +99,12 @@ function registerSessionRoutes(router, deps) {
   router.post('/session/revoke', route(async (req, res) => {
     const { userId, token } = readCredential(body(req).credential);
     rateLimited(limiter.hit('revoke-credential', hashCredentialToken(token), config().server.rate_limits.restore_per_min_credential));
-    if (await credentials.revoke({ userId, token })) log.info(`[session] user ${userId} revoked a credential`);
+    if (await credentials.revoke({ userId, token })) {
+      log.info(`[session] user ${userId} revoked a credential`);
+      social.pushChanged([userId]);
+    }
     sendOk(res, {});
   }));
 }
 
-module.exports = { registerSessionRoutes, PASSWORD_MAX };
+module.exports = { registerSessionRoutes, readCredential, PASSWORD_MAX };

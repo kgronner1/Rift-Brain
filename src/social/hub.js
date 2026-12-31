@@ -26,6 +26,20 @@
 // - In-app invites: one per (inviter, invitee), INVITE_TTL_MS (60 s, gap-fill); a newer one replaces the older. A
 //   block, the end of a friendship (gap-fill: an invite from someone no longer a friend could not be followed anyway),
 //   an account's delete, and the invitee joining the inviter (join_user {friend}) drop them.
+// - Notifications (RJ 497; Wobble Planet specs/push.md, 2.2, 2.3), through `push` (src/push/index.js):
+//   * An offline friend this brain can push to carries `notify: true`. pushChanged(uids) says those accounts' phones
+//     changed; the sweep notices what this brain can push to changing (flags.push).
+//   * An invite to a friend who is offline and can be pushed to lives PUSHED_INVITE_TTL_MS, and its push goes when the
+//     route says the inviter has been answered (pushInvite). To one who is not offline, it is as before, but when their
+//     app has not polled within CLOSED_APP_MS of it (it had closed and still looked open) and they can be pushed to,
+//     the push goes then and the invite lives PUSHED_INVITE_TTL_MS from when it was made.
+//   * One push a pair (inviter to invitee) every PUSH_EVERY_MS. An invite inside it lives as long, and sends none.
+//   * An invite made while an older one still stands, unheard (no poll of the invitee's since it was made), is the older
+//     one renewed: its id, and never less life than it had left. A poll arriving is what hears an invite (heard()).
+//   * expires_in, the answer's, is how long the inviter's app shows SENT: 60, or for an invite with more than 60 s left
+//     the seconds until another would push again.
+//   * Nothing here knows of a mute. The pusher looks for one just before it sends, so an invite to a friend who muted
+//     the inviter runs every rule above, clock and answer included, as if its push had gone.
 // - Friends' lobbies (RJ 602, spec 2.8): a friend in a lobby or a match carries `lobby`, the match registry's
 //   lobbyOf() without its members, and `invited`: whether a player seated there has a live invite out to the viewer
 //   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
@@ -47,10 +61,14 @@ const crypto = require('crypto');
 const log = require('../log');
 const friendStore = require('../storage/friends');
 const { emptyLoadout } = require('../contract/shop');
+const { NO_PUSH } = require('../push');
 
 const WAIT_CAP_SEC = 25;
 const ONLINE_MS = 40 * 1000;
 const INVITE_TTL_MS = 60 * 1000;
+const PUSHED_INVITE_TTL_MS = 10 * 60 * 1000;
+const PUSH_EVERY_MS = 2 * 60 * 1000;
+const CLOSED_APP_MS = 10 * 1000;
 const SWEEP_MS = 5 * 1000;
 const SUPERSEDED_POLL_AFTER_MS = WAIT_CAP_SEC * 1000;
 const UNHELD_POLL_AFTER_MS = WAIT_CAP_SEC * 1000;
@@ -85,21 +103,25 @@ function idsOf(rows) {
   return ids;
 }
 
-// store: {socialRows(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
+// store: {socialRows(uid), friendIds(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
 // seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it | null,
 // partyExitOf: uid -> their party_exit | null, and partyMates: uid -> the uids in their party | null (RJ 604); all the
-// match registry's.
+// match registry's. push (RJ 497): src/push/index.js's providers, reaches, canPush and deliver.
 function createSocialHub({
   store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyExitOf = () => null,
-  partyMates = () => null, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
+  partyMates = () => null, push = NO_PUSH, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
   const held = new Map(); // uid -> {uid, since, rows, ids, readGen, party, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
   const online = new Set(); // uids last reported online, so going offline is noticed
-  const invites = new Map(); // `${from}>${to}` -> {id, from, fromName, to, createdAt, expiresAt}
+  // `${from}>${to}` -> {id, from, fromName, to, createdAt, expiresAt, heard: the invitee's app has polled since, due: its
+  // push goes once the inviter is answered, timer: the CLOSED_APP_MS look}
+  const invites = new Map();
+  const pushedAt = new Map(); // `${from}>${to}` -> when that pair's last push went, or would have but for a mute
   const gen = new Map(); // uid -> how many database changes the hub has heard of (a read that raced one reads again)
   const seq = new Map(); // uid -> the number of the account's newest poll
   let sweepTimer = null;
+  let pushable = push.providers().join();
 
   // --- presence ----------------------------------------------------------------------------------------------------
 
@@ -129,10 +151,12 @@ function createSocialHub({
     return out.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   }
 
-  // RJ 602: friend <f>'s entry in a view of user <uid>'s; `inviters` the uids with a live invite out to <uid>.
+  // RJ 602: friend <f>'s entry in a view of user <uid>'s; `inviters` the uids with a live invite out to <uid>. f.push
+  // (RJ 497), what their phones are registered with, is never shown: only `notify` is.
   function friendEntry(f, inviters) {
     const p = presence(f.user_id);
     const entry = { user_id: f.user_id, username: f.username, presence: p };
+    if (p === 'offline' && push.reaches(f.push)) entry.notify = true;
     const l = p === 'lobby' || p === 'match' ? lobbyOf(f.user_id) : null;
     if (l) {
       const { members, ...shown } = l;
@@ -264,6 +288,7 @@ function createSocialHub({
     if (signal && signal.aborted) return null;
     const mine = (seq.get(uid) || 0) + 1;
     seq.set(uid, mine);
+    heard(uid);
     touch(uid);
     const older = held.get(uid);
     if (older) answer(older, SUPERSEDED_POLL_AFTER_MS);
@@ -342,14 +367,99 @@ function createSocialHub({
     if (e) answerIfMoved(e);
   }
 
-  // An in-app invite from <from> (named fromName) to <to>, replacing any earlier one between them that way. The route
-  // has checked the friendship. Returns {id, expires_in}.
-  function invite(from, fromName, to) {
+  // An invite goes, and its look for a closed app with it.
+  function forget(key) {
+    const inv = invites.get(key);
+    if (!inv) return false;
+    quiet(inv);
+    return invites.delete(key);
+  }
+
+  function quiet(inv) {
+    if (inv.timer) timers.clear(inv.timer);
+    inv.timer = null;
+  }
+
+  // Whether <inv> still stands, and its invitee's app has not polled since it was made.
+  function unheard(inv) {
+    return invites.get(`${inv.from}>${inv.to}`) === inv && inv.expiresAt > now() && !inv.heard;
+  }
+
+  // When another push may go for that pair; not after now when one may go now.
+  function nextPushAt(key) {
+    return pushedAt.has(key) ? pushedAt.get(key) + PUSH_EVERY_MS : -Infinity;
+  }
+
+  // An in-app invite from <from> (named fromName) to <to>, replacing or renewing any earlier one between them that way.
+  // The route has checked the friendship. canPush (RJ 497): push.canPush(to), read just before. Returns {id,
+  // expires_in}; the push, when one is due, waits for pushInvite().
+  function invite(from, fromName, to, { canPush = false } = {}) {
     const t = now();
-    const inv = { id: newInviteId(), from, fromName: String(fromName), to, createdAt: t, expiresAt: t + INVITE_TTL_MS };
-    invites.set(`${from}>${to}`, inv);
+    const key = `${from}>${to}`;
+    const closed = presence(to) === 'offline';
+    const pushed = closed && canPush;
+    let inv = invites.get(key);
+    if (!inv || !unheard(inv)) {
+      forget(key);
+      inv = { id: newInviteId(), from, fromName: '', to, createdAt: t, expiresAt: 0, heard: false, due: false, timer: null };
+      invites.set(key, inv);
+    }
+    inv.fromName = String(fromName);
+    inv.createdAt = t;
+    inv.expiresAt = Math.max(inv.expiresAt, t + (pushed ? PUSHED_INVITE_TTL_MS : INVITE_TTL_MS));
+    const next = nextPushAt(key);
+    inv.due = pushed && next <= t;
+    if (pushed) quiet(inv);
+    if (!closed && !inv.timer && push.providers().length) inv.timer = timers.set(() => lookAgain(inv), CLOSED_APP_MS);
     wakeInvitee(to);
-    return { id: inv.id, expires_in: INVITE_TTL_MS / 1000 };
+    const until = inv.due ? t + PUSH_EVERY_MS : next;
+    const lasts = inv.expiresAt - t > INVITE_TTL_MS && until > t;
+    return { id: inv.id, expires_in: lasts ? Math.ceil((until - t) / 1000) : INVITE_TTL_MS / 1000 };
+  }
+
+  function sendPush(inv, at) {
+    pushedAt.set(`${inv.from}>${inv.to}`, at);
+    push.deliver({
+      id: inv.id, from: inv.from, fromName: inv.fromName, to: inv.to,
+      live: () => (unheard(inv) ? { expiresAt: inv.expiresAt } : null),
+    });
+  }
+
+  // RJ 497: the inviter has <from>'s answer: their invite to <to>'s push goes now, if it is due one.
+  function pushInvite(from, to) {
+    const inv = invites.get(`${from}>${to}`);
+    if (!inv || !inv.due) return;
+    inv.due = false;
+    sendPush(inv, inv.createdAt);
+  }
+
+  // RJ 497: CLOSED_APP_MS after an invite to a friend who was not offline. No poll since: their app is closed after all.
+  async function lookAgain(inv) {
+    inv.timer = null;
+    if (!unheard(inv) || !(await push.canPush(inv.to)) || !unheard(inv)) return;
+    inv.expiresAt = Math.max(inv.expiresAt, inv.createdAt + PUSHED_INVITE_TTL_MS);
+    if (nextPushAt(`${inv.from}>${inv.to}`) <= now()) sendPush(inv, now());
+  }
+
+  // RJ 497: a poll of <uid>'s arrived (the route says so of one it refuses, too): their app is open, and has, or is
+  // about to have, every invite out to them.
+  function heard(uid) {
+    for (const inv of invites.values()) {
+      if (inv.to !== uid) continue;
+      inv.heard = true;
+      quiet(inv);
+    }
+  }
+
+  // RJ 497: these accounts' phones changed (an address kept, moved or gone): their friends' views (`notify`) are read
+  // again. While this brain can push to nobody no view shows it, and the sweep reads them all when that changes.
+  async function pushChanged(uids) {
+    if (!uids.length || !push.providers().length) return;
+    try {
+      for (const uid of new Set(uids)) changed(await store.friendIds(uid));
+    } catch (e) {
+      logger.error(`[social] reading whose friends' phones changed failed: ${e.message}`);
+    }
   }
 
   // RJ 602: who has a live invite out to <uid>, the uids (what lets them into an INVITE ONLY lobby).
@@ -359,13 +469,13 @@ function createSocialHub({
 
   // Drops <from>'s invite to <to>, if any (the invitee joined the inviter).
   function dropInvite(from, to) {
-    if (invites.delete(`${from}>${to}`)) wakeInvitee(to);
+    if (forget(`${from}>${to}`)) wakeInvitee(to);
   }
 
   // A friendship ended, or a block came between a and b: their invites both ways go, and both views are read again.
   function pairEnded(a, b) {
-    invites.delete(`${a}>${b}`);
-    invites.delete(`${b}>${a}`);
+    forget(`${a}>${b}`);
+    forget(`${b}>${a}`);
     changed([a, b]);
   }
 
@@ -375,7 +485,7 @@ function createSocialHub({
     const touched = [uid];
     for (const [k, inv] of invites) {
       if (inv.from === uid || inv.to === uid) {
-        invites.delete(k);
+        forget(k);
         touched.push(inv.to);
       }
     }
@@ -394,7 +504,7 @@ function createSocialHub({
     const invitees = new Set();
     for (const [k, inv] of invites) {
       if (inv.expiresAt <= t) {
-        invites.delete(k);
+        forget(k);
         invitees.add(inv.to);
       }
     }
@@ -413,11 +523,17 @@ function createSocialHub({
     // go, so a write naming any account (a block, a request) leaves nothing behind for long.
     for (const m of [gen, seq]) for (const uid of m.keys()) if (!held.has(uid) && !seen.has(uid)) m.delete(uid);
     if (lapsed.length) presenceChanged(lapsed);
+    for (const [k, at] of pushedAt) if (t - at >= PUSH_EVERY_MS) pushedAt.delete(k);
+    const can = push.providers().join();
+    if (can !== pushable) {
+      pushable = can;
+      changed([...held.keys()]);
+    }
   }
 
   return {
     poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait,
-    epoch, partyChanged, partyView,
+    epoch, partyChanged, partyView, canPush: push.canPush, pushInvite, heard, pushChanged,
     start() {
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {
@@ -433,16 +549,18 @@ function createSocialHub({
     stop() {
       if (sweepTimer) clearInterval(sweepTimer);
       sweepTimer = null;
+      for (const inv of invites.values()) quiet(inv);
     },
     // Tests and diagnostics.
     get held() { return held; },
     get invites() { return invites; },
     get online() { return online; },
     get counts() { return { gen: gen.size, seq: seq.size, seen: seen.size }; },
+    get pushedAt() { return pushedAt; },
   };
 }
 
 module.exports = {
-  createSocialHub, clampWait, WAIT_CAP_SEC, ONLINE_MS, INVITE_TTL_MS, SWEEP_MS, SUPERSEDED_POLL_AFTER_MS,
-  UNHELD_POLL_AFTER_MS,
+  createSocialHub, clampWait, WAIT_CAP_SEC, ONLINE_MS, INVITE_TTL_MS, PUSHED_INVITE_TTL_MS, PUSH_EVERY_MS,
+  CLOSED_APP_MS, SWEEP_MS, SUPERSEDED_POLL_AFTER_MS, UNHELD_POLL_AFTER_MS,
 };

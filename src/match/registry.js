@@ -1921,6 +1921,7 @@ function createMatchRegistry({
     partyBlock,
     partyUnfriend,
     notePoll,
+    noteInvite: parties.noteInvite,
     partyOf,
     partyExitOf,
     partyMates,
