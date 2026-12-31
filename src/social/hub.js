@@ -418,6 +418,7 @@ function createSocialHub({
   }
 
   function sendPush(inv, at) {
+    inv.due = false;
     pushedAt.set(`${inv.from}>${inv.to}`, at);
     push.deliver({
       id: inv.id, from: inv.from, fromName: inv.fromName, to: inv.to,
@@ -429,7 +430,6 @@ function createSocialHub({
   function pushInvite(from, to) {
     const inv = invites.get(`${from}>${to}`);
     if (!inv || !inv.due) return;
-    inv.due = false;
     sendPush(inv, inv.createdAt);
   }
 

@@ -199,6 +199,29 @@ test('a push after 10 s runs the same clock; an invite made meanwhile, while sti
   assert.equal(r.sent.length, 1);
 });
 
+test('an invite made again while the 10 s look is still reading: one push, whichever of the two sends it', async () => {
+  for (const lookFirst of [true, false]) {
+    const r = rig();
+    await r.hub.poll(2, {});
+    await r.timers.advance(35 * SEC);
+    // 45 s after that poll the friend is offline; the look runs at the same moment, and its read is held.
+    const a = await r.invite();
+    assert.equal(a.expires_in, 60);
+    const read = r.store.pushProviders;
+    let release;
+    r.store.pushProviders = async (uid) => {
+      await new Promise((resolve) => { release = resolve; });
+      return read(uid);
+    };
+    await r.timers.advance(10 * SEC);
+    const b = r.hub.invite(1, 'nova', 2, { canPush: true });
+    assert.deepEqual([b, r.live().due], [{ id: a.id, expires_in: 120 }, true]);
+    const steps = [async () => { release(); await r.timers.settle(); }, async () => { r.hub.pushInvite(1, 2); await r.timers.settle(); }];
+    for (const step of lookFirst ? steps : steps.reverse()) await step();
+    assert.deepEqual(r.sent.map((s) => [s.invite, s.at]), [[a.id, 45 * SEC]], `the look first: ${lookFirst}`);
+  }
+});
+
 test('the kept id: while the older one is live and unheard; a new one once the app has polled, or it has expired', async () => {
   const r = rig();
   const a = await r.invite();
