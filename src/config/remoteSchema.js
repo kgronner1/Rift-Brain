@@ -32,8 +32,11 @@ const ACTION_KINDS = ['dismiss', 'retry', 'open_url', 'open_store', 'login'];
 // party_room (RJ 614): a party's members see each other's ships on the main menu (GET /v1/party/room) when true; when
 // false the brain closes every room connection 4404 and clients draw no other member's ship. It needs parties (and
 // friends) too.
+// push (RJ 497; Wobble Planet specs/push.md, 2.6): clients ask about notifications and show the switch when true; when
+// false the brain sends none, shows no `notify` and refuses a registration (VALIDATION, messages.PUSH_OFF), but takes
+// push/off. It needs friends too. Default false: no client may ask before its brain has a key.
 const FLAG_NAMES = ['multiplayer', 'quickplay', 'private_lobbies', 'account_creation', 'feedback', 'guest_play', 'invites',
-  'friends', 'parties', 'party_room'];
+  'friends', 'parties', 'party_room', 'push'];
 // server.rate_limits: every key is per minute unless its name says otherwise; [lo, hi] for each.
 const RATE_LIMITS = Object.freeze({
   login_per_min_ip: [1, 100000],
