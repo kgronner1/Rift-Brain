@@ -10,6 +10,10 @@
 #      were, the file still 600)
 #   3. rift-brain-<env> alone is restarted, only if 1 or 2 changed something and its code has src/push/; then its own
 #      [push] lines are shown, which name the providers it has keys for
+# A run that is cut off, or fails, is finished by running it again:
+#   - keys/.restart-pending is there from before the first change until the brain has answered after its restart. While
+#     it is, a run restarts the brain whatever else it finds to do, and the plan says so
+#   - a staged file that no run moved is named by the plan and removed by the next --apply, for either provider
 # It prints which files and which .env names change, never a key or a value. Every file is created under umask 077, so
 # none is ever readable by anyone else, not even for a moment.
 set -euo pipefail
@@ -39,6 +43,8 @@ BRAIN_DIR="$RJ_ROOT/$ENV_NAME/brain"
 KEYS_DIR="$RJ_ROOT/$ENV_NAME/keys"
 DOTENV="$BRAIN_DIR/.env"
 APP="rift-brain-$ENV_NAME"
+PENDING="$KEYS_DIR/.restart-pending"
+NEW_ENV=""
 CHANGED=0
 
 say() { echo "[push_keys $ENV_NAME] $*"; }
@@ -51,7 +57,7 @@ dotenv_get() { sed -n "s/^$1=//p" "$DOTENV" | tail -n 1; }
 if [ "$APPLY" = 1 ]; then
   say "APPLY"
   # What is still staged when this ends, however it ends, goes.
-  trap 'rm -f "$KEYS_DIR/.fcm.json.new" "$KEYS_DIR/.apns.p8.new"' EXIT
+  trap 'rm -f "$KEYS_DIR/.fcm.json.new" "$KEYS_DIR/.apns.p8.new" ${NEW_ENV:+"$NEW_ENV"}' EXIT
 else
   say "PLAN only: nothing on this box changes"
 fi
@@ -63,6 +69,28 @@ if [ -e "$KEYS_DIR" ]; then
   [ -d "$KEYS_DIR" ] && [ -O "$KEYS_DIR" ] || die "$KEYS_DIR is not a directory of $(id -un)'s"
   [ "$(mode "$KEYS_DIR")" = drwx------ ] || die "$KEYS_DIR is $(mode "$KEYS_DIR"), not drwx------: others may read it. Make it 700, then run this again"
 fi
+EARLIER=0
+[ ! -e "$PENDING" ] || EARLIER=1
+
+# A key a run staged and never moved: <file name> <this run's SHA-256 for it, or none>.
+left_behind() {
+  local staged="$KEYS_DIR/.$1.new"
+  [ -e "$staged" ] || return 0
+  if [ "$APPLY" = 0 ]; then
+    plan "remove $staged, a key that a run which was cut off left there"
+  elif [ -z "$2" ]; then
+    rm -f "$staged"
+    say "removed $staged, a key that a run which was cut off left there"
+  fi
+}
+left_behind fcm.json "$FCM_SHA"
+left_behind apns.p8 "$APNS_SHA"
+
+# Before each change (--apply).
+changing() {
+  : > "$PENDING"
+  CHANGED=1
+}
 
 # One key: <what> <file name> <sha256>.
 install_key() {
@@ -78,14 +106,14 @@ install_key() {
   fi
   [ -f "$staged" ] || die "$1: nothing was staged at $staged"
   [ "$(sha "$staged")" = "$3" ] || die "$1: what arrived is not what was sent; run it again"
+  changing
   mv -f "$staged" "$file"
-  CHANGED=1
   say "$1: wrote $file (600)"
 }
 
 # .env lines: <name> <value> ...
 set_dotenv() {
-  local names=() lines=() drop=() n tmp
+  local names=() lines=() drop=() n
   while [ $# -gt 0 ]; do
     if [ "$(dotenv_get "$1")" != "$2" ] || [ "$(grep -c "^$1=" "$DOTENV")" != 1 ]; then
       names+=("$1"); lines+=("$1=$2"); drop+=(-e "^$1=")
@@ -93,11 +121,11 @@ set_dotenv() {
     shift 2
   done
   [ "${#names[@]}" -gt 0 ] || { say "$DOTENV names it already"; return; }
-  CHANGED=1
-  if [ "$APPLY" = 0 ]; then plan "set ${names[*]} in $DOTENV"; return; fi
-  tmp="$(mktemp "$BRAIN_DIR/.env.XXXXXX")"
-  { grep -v "${drop[@]}" "$DOTENV" || true; for n in "${lines[@]}"; do printf '%s\n' "$n"; done; } > "$tmp"
-  mv -f "$tmp" "$DOTENV"
+  if [ "$APPLY" = 0 ]; then plan "set ${names[*]} in $DOTENV"; CHANGED=1; return; fi
+  changing
+  NEW_ENV="$(mktemp "$BRAIN_DIR/.env.XXXXXX")"
+  { grep -v "${drop[@]}" "$DOTENV" || true; for n in "${lines[@]}"; do printf '%s\n' "$n"; done; } > "$NEW_ENV"
+  mv -f "$NEW_ENV" "$DOTENV"
   say "set ${names[*]} in $DOTENV (600)"
 }
 
@@ -112,9 +140,11 @@ fi
 
 if [ ! -f "$BRAIN_DIR/src/push/index.js" ]; then
   say "NOTE: the code $APP runs has no push yet; it reads the keys from the first deploy that has"
-elif [ "$CHANGED" = 0 ]; then
-  say "nothing to change: $APP is not restarted"
+  [ "$APPLY" = 0 ] || rm -f "$PENDING"
+elif [ "$CHANGED$EARLIER" = 00 ]; then
+  say "the keys and $DOTENV are as they should be: $APP is not restarted"
 elif [ "$APPLY" = 0 ]; then
+  [ "$EARLIER" = 0 ] || say "an earlier run changed a key or $DOTENV, and never saw $APP come back from its restart"
   plan "restart $APP alone: what it keeps in memory (in-app invites, parties) is dropped"
 else
   pm2 restart "$APP" --update-env >/dev/null
@@ -124,7 +154,8 @@ else
     if curl -fsS -o /dev/null "http://127.0.0.1:$port/"; then ok=1; break; fi
     sleep 1
   done
-  [ "$ok" = 1 ] || die "$APP does not answer on 127.0.0.1:$port after its restart: pm2 logs $APP"
+  [ "$ok" = 1 ] || die "$APP does not answer on 127.0.0.1:$port after its restart: pm2 logs $APP. Run this again to restart it again"
+  rm -f "$PENDING"
   say "restarted $APP; its last [push] lines:"
   pm2 logs "$APP" --lines 100 --nostream 2>/dev/null | grep '\[push\]' | tail -n 3 || say "WARNING: it has logged none; see pm2 logs $APP"
 fi

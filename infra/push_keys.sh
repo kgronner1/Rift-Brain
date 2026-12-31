@@ -9,7 +9,8 @@
 #   --fcm <file>             Android: the Firebase service account's JSON key
 #   --apns <file>            iOS: Apple's .p8, with --apns-key-id <10 characters> and --apns-team-id <10 characters>
 #
-# Either provider alone, or both; one not named is left as it is on the box. A re-run with the same keys changes nothing.
+# Either provider alone, or both; one not named is left as it is on the box. A re-run with the same keys changes nothing,
+# or finishes a run that was cut off: the restart it did not get to, and any copy of a key it left on the box.
 # Each file is checked here first, as the brain will read it (src/push/keys.js), and goes over SSH's stdin: no copy is
 # left on this Mac, no key is ever an argument, and nothing of one is printed.
 # Reads ~/.config/rift-jumpers/deploy.env: RJ_DEPLOY_PEM, RJ_DEPLOY_HOST (user@host). Undo: infra/README.md, "Push keys".
@@ -97,6 +98,7 @@ fi
 echo "[push_keys] $ENV_NAME on $RJ_DEPLOY_HOST ($MODE)"
 "${SSH[@]}" "$RJ_DEPLOY_HOST" "bash -s -- $ARGS" < "$INFRA_DIR/box/push_keys.sh"
 [ "$MODE" = apply ] || exit 0
+trap '[ $? = 0 ] || echo "push_keys.sh: NOT finished: run the same command again. A copy of a key may be left on the box until then" >&2' EXIT
 [ -z "$FCM" ] || "${SSH[@]}" "$RJ_DEPLOY_HOST" "$(stage fcm.json)" < "$FCM"
 [ -z "$APNS" ] || "${SSH[@]}" "$RJ_DEPLOY_HOST" "$(stage apns.p8)" < "$APNS"
 "${SSH[@]}" "$RJ_DEPLOY_HOST" "bash -s -- $ARGS --apply" < "$INFRA_DIR/box/push_keys.sh"

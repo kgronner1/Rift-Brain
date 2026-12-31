@@ -231,6 +231,11 @@ as it is. The same command with a new key replaces the old one, and with the sam
 on the Mac first, as the brain will read it, and travels over SSH's stdin. Nothing is sent to anyone until `flags.push`
 is on in the config document as well.
 
+A run that is cut off (SSH dropped, or the brain did not come back up) is finished by the same command again, or by either
+provider's: `/opt/rj/<env>/keys/.restart-pending` is there from the first change until the brain has answered after its
+restart, and while it is there a run restarts the brain even with nothing else to do. A copy of a key that was sent and
+never put in place (`keys/.fcm.json.new`, `keys/.apns.p8.new`; 600) is named by the plan and removed by the next `--apply`.
+
 **Undo:** `flags.push` off stops every push. To take a key off the box, delete the file under `/opt/rj/<env>/keys/` and its
 lines from `/opt/rj/<env>/brain/.env`, then `pm2 restart rift-brain-<env>`; revoke it at Google or Apple if it leaked.
 
