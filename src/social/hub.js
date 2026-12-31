@@ -103,10 +103,10 @@ function idsOf(rows) {
   return ids;
 }
 
-// store: {socialRows(uid), friendIds(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and lobbyOf: uid -> the
-// seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it | null,
-// partyExitOf: uid -> their party_exit | null, and partyMates: uid -> the uids in their party | null (RJ 604); all the
-// match registry's. push (RJ 497): src/push/index.js's providers, reaches, canPush and deliver.
+// store: {socialRows(uid), friendIds(uid)} (storage/friends.js). presenceOf: uid -> 'match' | 'lobby' | null, and
+// lobbyOf: uid -> the seat's lobby with its `members` | null (RJ 602); partyOf: uid -> the party as the registry reads it
+// | null, partyExitOf: uid -> their party_exit | null, and partyMates: uid -> the uids in their party | null (RJ 604);
+// all the match registry's. push (RJ 497): src/push/index.js's providers, reaches, canPush and deliver.
 function createSocialHub({
   store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyExitOf = () => null,
   partyMates = () => null, push = NO_PUSH, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,

@@ -285,8 +285,8 @@ function createParties({ now, windowMs, newId }) {
   }
 
   return {
-    of, member, ledBy, bySlot, notePoll, noteCall, noteInvite, markAway, capable, protocolOf, heardAt, away, awaySince, saw, create,
-    add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
+    of, member, ledBy, bySlot, notePoll, noteCall, noteInvite, markAway, capable, protocolOf, heardAt, away, awaySince, saw,
+    create, add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
     all() { return parties.values(); },
     get size() { return parties.size; },
     // Tests and diagnostics.

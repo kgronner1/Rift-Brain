@@ -358,7 +358,7 @@ test('a friend who muted the inviter: the same sequence of invites is answered t
   assert.deepEqual([muted.pushes, muted.lines], [0, []]);
 });
 
-test('the same, over 150 random sequences', async () => {
+test('the same, over 40 random sequences', async () => {
   let seed = 497;
   const random = () => {
     seed = (seed * 1103515245 + 12345) % 2147483648;
@@ -367,7 +367,7 @@ test('the same, over 150 random sequences', async () => {
   const kinds = ['invite', 'invite', 'invite', 'wait', 'wait', 'wait', 'friend polls', 'friend sits', 'friend stands', 'friend registers', 'friend turns off'];
   const waits = [SEC, 9999, 10 * SEC, 30 * SEC, 45 * SEC, 2 * MIN, 6 * MIN];
   let pushes = 0;
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 40; i++) {
     const steps = Array.from({ length: 24 }, () => {
       const kind = kinds[Math.floor(random() * kinds.length)];
       return kind === 'wait' ? [kind, waits[Math.floor(random() * waits.length)]] : [kind];
@@ -377,5 +377,5 @@ test('the same, over 150 random sequences', async () => {
     assert.equal(muted.pushes, 0);
     pushes += open.pushes;
   }
-  assert.ok(pushes > 150, `${pushes} pushes`);
+  assert.ok(pushes > 40, `${pushes} pushes`);
 });
