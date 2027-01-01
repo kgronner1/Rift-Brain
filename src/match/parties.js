@@ -14,10 +14,10 @@
 //   not known, the base look (every slot ""), and the registry reads it at their join, and at the party's next ones
 //   until it is.
 // - An app, per account: when it last polled GET /v1/me/social, when it last polled with party=1 (capable: an app with
-//   parties, for windowMs), its away mark (POST /v1/party/away, until its next poll), its latest protocol (X-RJ-Wire /
-//   X-RJ-Wire-Fp of a poll or a party call), and the username and guest flag its latest poll read (so a member's entry
-//   follows a rename or a guest's upgrade). Only an app that polls with party=1, or a member's, is kept; one in no party
-//   goes once it has not been seen for windowMs.
+//   parties, for windowMs; an in-app invite it sends since counts too, noteInvite), its away mark (POST /v1/party/away,
+//   until its next poll), its latest protocol (X-RJ-Wire / X-RJ-Wire-Fp of a poll or a party call), and the username and
+//   guest flag its latest poll read (so a member's entry follows a rename or a guest's upgrade). Only an app that polls
+//   with party=1, or a member's, is kept; one in no party goes once it has not been seen for windowMs.
 // - Away (spec 2.9, "Away"): a member is away while their app's away mark stands, or when the brain has heard nothing
 //   from it for ONLINE_MS (no poll received: holding a seat is not hearing from it). Gap-fill: joining a party counts as
 //   hearing from the joiner's app (a guest who opens a link joins before their first poll, and is not away for it), and
@@ -113,6 +113,12 @@ function createParties({ now, windowMs, newId }) {
     const a = app(uid);
     a.seenAt = now();
     noteProtocol(a, wire, fp);
+  }
+
+  // <uid>'s app sent an in-app invite (RJ 497): an app with parties is still one for windowMs from here, as long as the
+  // invite can live, so an inviter who then closes the game still makes the party when it is accepted.
+  function noteInvite(uid) {
+    if (capable(uid)) apps.get(uid).partyAt = now();
   }
 
   // POST /v1/party/away by <uid>'s app: away until its next poll. A mark already standing keeps its time (the kick is
@@ -279,8 +285,8 @@ function createParties({ now, windowMs, newId }) {
   }
 
   return {
-    of, member, ledBy, bySlot, notePoll, noteCall, markAway, capable, protocolOf, heardAt, away, awaySince, saw, create,
-    add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
+    of, member, ledBy, bySlot, notePoll, noteCall, noteInvite, markAway, capable, protocolOf, heardAt, away, awaySince, saw,
+    create, add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
     all() { return parties.values(); },
     get size() { return parties.size; },
     // Tests and diagnostics.

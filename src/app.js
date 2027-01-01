@@ -25,6 +25,10 @@ const { createGuestCull } = require('./guests/cull');
 const { createInviteSweep } = require('./invites/sweep');
 const { createSocialHub } = require('./social/hub');
 const { createPartyRoom } = require('./social/partyRoom');
+const { createPush, createTagger } = require('./push');
+const { createFcm } = require('./push/fcm');
+const { createApns } = require('./push/apns');
+const { loadFcmKey, loadApnsKey } = require('./push/keys');
 const { openCatalog } = require('./contract/shop');
 const { logCatalogOpened, checkCatalogSources, partyLoadout } = require('./storage/shop');
 
@@ -163,16 +167,9 @@ async function main() {
   match.start();
   const admission = createAdmission({ env, config });
   admission.start();
-  // RJ 496: the social long-poll, presence and in-app invites, in memory; presence follows the registry's seats. RJ 604:
-  // and each member's view of their party, which follows the registry's parties.
-  const social = createSocialHub({
-    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyExitOf: match.partyExitOf,
-    partyMates: match.partyMates,
-  });
-  match.onPresence(social.presenceChanged);
-  match.onParty(social.partyChanged);
+  const { app, social } = createPublicSide({ env, remote, config, match, admission, catalog });
   social.start();
-  const server = await listen(createPublicApp(null, { v1: { env, remote, match, admission, social, catalog } }), env.PUBLIC_PORT, env.BIND_HOST, 'public');
+  const server = await listen(app, env.PUBLIC_PORT, env.BIND_HOST, 'public');
   startPartyRoom(server, { env, config, match });
   // RJ 601: each accolade item's key against the two accolade tables; never throws, and closes nothing (such an item
   // stays locked). Not awaited: the rest of the boot does not wait on it.
@@ -186,6 +183,44 @@ async function main() {
     log.info(`[invites] links are ${env.JOIN_URL_BASE}/<id>; the lookup's CORS allows ${env.JOIN_PAGE_ORIGINS.join(', ') || 'no origin'}; a follow waits ${env.FOLLOW_WINDOW_SEC} s`);
   }
   else log.warn(`[invites] JOIN_URL_BASE is not set for ENV=${env.ENV}: POST /v1/me/invites answers INTERNAL`);
+}
+
+// What a new environment's public listener serves, as main() runs it: the /v1 app, and behind it the social hub (RJ 496:
+// the long-poll, presence and in-app invites, in memory; presence follows the registry's seats. RJ 604: and each
+// member's view of their party, which follows the registry's parties) with the pushes its invites are due (RJ 497).
+// stubs: {push, hub, v1}, what a test gives createPush(), createSocialHub() and the /v1 router of its own.
+function createPublicSide({ env, remote, config, match, admission, catalog }, stubs = {}) {
+  const push = startPush(env, config, stubs.push);
+  const social = createSocialHub({
+    presenceOf: match.presenceOf, lobbyOf: match.lobbyOf, partyOf: match.partyOf, partyExitOf: match.partyExitOf,
+    partyMates: match.partyMates, push, ...stubs.hub,
+  });
+  push.onDropped(social.pushChanged);
+  match.onPresence(social.presenceChanged);
+  match.onParty(social.partyChanged);
+  return { app: createPublicApp(null, { v1: { env, remote, match, admission, social, push, catalog, ...stubs.v1 } }), social };
+}
+
+// RJ 497: push notifications (src/push/): a sender for each provider whose key the .env names and that reads. Anything
+// wrong with one is a warning and leaves it off; it never stops the boot. deps: createPush()'s, for a test.
+function startPush(env, config, deps = {}) {
+  const logger = deps.logger || log;
+  for (const w of env.PUSH_WARNINGS) logger.warn(`[push] ${w}`);
+  const senders = {};
+  const add = (name, setting, make) => {
+    if (!setting) return;
+    try {
+      senders[name] = make(setting);
+    } catch (e) {
+      logger.warn(`[push] ${name === 'fcm' ? 'FCM_KEY_FILE' : 'APNS_KEY_FILE'} ${e.message}: no ${name === 'fcm' ? 'Android' : 'iOS'} phone is notified`);
+    }
+  };
+  const now = deps.now ? { now: deps.now } : {};
+  add('fcm', env.PUSH.fcm, ({ keyFile, url }) => createFcm({ key: loadFcmKey(keyFile), url, ...now }));
+  add('apns', env.PUSH.apns, ({ keyFile, keyId, teamId, url }) => createApns({ key: { privateKey: loadApnsKey(keyFile), keyId, teamId }, url, ...now }));
+  const names = Object.keys(senders);
+  logger.info(`[push] ${names.length ? `keys for ${names.join(' and ')}` : 'no keys: nobody is notified'}; flags.push is ${config().flags.push}`);
+  return createPush({ config, senders, tagOf: createTagger(env.SESSION_KEY), ...deps });
 }
 
 // RJ 614: the party room (social/partyRoom.js), a WebSocket on the public listener: closed for whoever the registry takes
@@ -230,4 +265,6 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { createPublicApp, createInternalApp, startPartyRoom, closeRoomOnSignal, main };
+module.exports = {
+  createPublicApp, createInternalApp, createPublicSide, startPush, startPartyRoom, closeRoomOnSignal, main,
+};

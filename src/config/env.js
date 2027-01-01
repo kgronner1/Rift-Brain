@@ -1,5 +1,7 @@
 'use strict';
 
+const { pushUrl } = require('../push/keys');
+
 // The brain's whole configuration comes from its environment (.env on the box), validated once at boot,
 // so the same code runs as the legacy brain (ENV unset) and as dev or alpha.
 
@@ -166,6 +168,7 @@ function loadEnv(raw = process.env) {
 
   const mysql = readMysql(raw, problems);
   const feedbackSheet = readFeedbackSheet(raw);
+  const push = readPush(raw);
   // RJ 493: when the guest cull first runs after boot, and how often after that. A local stack sets them short.
   const guestCullFirstSec = readSeconds(raw, 'GUEST_CULL_FIRST_SEC', 300, 0, problems);
   const guestCullEverySec = readSeconds(raw, 'GUEST_CULL_EVERY_SEC', 3600, 1, problems);
@@ -200,6 +203,10 @@ function loadEnv(raw = process.env) {
     FEEDBACK_SHEET: feedbackSheet.sheet,
     // Why a half-set or malformed pair was ignored; app.js logs each at boot.
     FEEDBACK_SHEET_WARNINGS: Object.freeze(feedbackSheet.warnings),
+    // RJ 497: where each push provider's key is ({keyFile, url} and {keyFile, keyId, teamId, url}), or null: off.
+    PUSH: Object.freeze({ fcm: push.fcm, apns: push.apns }),
+    // Why a half-set provider was ignored; app.js logs each at boot.
+    PUSH_WARNINGS: Object.freeze(push.warnings),
     GUEST_CULL_FIRST_SEC: guestCullFirstSec,
     GUEST_CULL_EVERY_SEC: guestCullEverySec,
     // RJ 458: what an invite's url starts with (no trailing slash), or null: POST /v1/me/invites answers INTERNAL.
@@ -298,6 +305,36 @@ function readFeedbackSheet(raw) {
     ok = false;
   }
   return { sheet: ok ? Object.freeze({ url, secret }) : null, warnings };
+}
+
+// The push providers (RJ 497; Wobble Planet specs/push.md, 2.6), each on its own: FCM_KEY_FILE (a service account's
+// JSON); APNS_KEY_FILE (the .p8) with APNS_KEY_ID and APNS_TEAM_ID (Apple's 10 characters). Unset: that provider is off.
+// Half set or malformed: one warning, and off, never a refusal to boot (as the feedback sheet's pair). FCM_URL and
+// APNS_URL point a test at a fake server (src/push/keys.js pushUrl: https, or http to 127.0.0.1); they are read only
+// with their provider's key. The files themselves are read by app.js (startPush).
+function readPush(raw) {
+  const warnings = [];
+  const get = (name) => (isBlank(raw[name]) ? null : String(raw[name]).trim());
+  const provider = (names, urlName, build) => {
+    const given = names.filter((n) => get(n) !== null);
+    if (given.length === 0) return null;
+    const off = (why) => {
+      warnings.push(`${why}: no ${urlName === 'FCM_URL' ? 'Android' : 'iOS'} phone is notified`);
+      return null;
+    };
+    if (given.length < names.length) return off(`${names.join(', ')} go together, and ${names.filter((n) => !given.includes(n)).join(', ')} is not set`);
+    for (const n of names.filter((x) => x.endsWith('_FILE'))) if (!get(n).startsWith('/')) return off(`${n} must be an absolute path`);
+    for (const n of names.filter((x) => x.endsWith('_ID'))) {
+      if (!/^[A-Z0-9]{10}$/.test(get(n))) return off(`${n} must be 10 capital letters and digits`);
+    }
+    const url = get(urlName) === null ? undefined : pushUrl(get(urlName));
+    if (url === null) return off(`${urlName} must be https (or http to 127.0.0.1)`);
+    return Object.freeze({ ...build(), ...(url ? { url } : {}) });
+  };
+  const fcm = provider(['FCM_KEY_FILE'], 'FCM_URL', () => ({ keyFile: get('FCM_KEY_FILE') }));
+  const apns = provider(['APNS_KEY_FILE', 'APNS_KEY_ID', 'APNS_TEAM_ID'], 'APNS_URL',
+    () => ({ keyFile: get('APNS_KEY_FILE'), keyId: get('APNS_KEY_ID'), teamId: get('APNS_TEAM_ID') }));
+  return { fcm, apns, warnings };
 }
 
 module.exports = { loadEnv, loadMysqlEnv, EnvError, ENVS, LEGACY_DEFAULTS, JOIN_URL_DEFAULTS };

@@ -255,15 +255,28 @@ function byAt(x, y) {
   return x.at - y.at || x.user_id - y.user_id;
 }
 
-// The database half of uid's social view (spec 2.2): {friends: [{user_id, username}], incoming: [{user_id, username,
-// at}], outgoing: [...], blocked: [{user_id, username, kind}]}. Friends and blocked by username; requests oldest first.
-// The social hub (src/social/hub.js) adds presence and invites.
-async function socialRows(uid, { db = getDB() } = {}) {
+// uid's accepted friends, the ids: whose views show uid as a friend.
+async function friendIds(uid, { db = getDB() } = {}) {
   const [rows] = await db.execute(
-    `SELECT f.user_hi AS other, f.requester_id, f.status, CAST(f.created_at AS CHAR) AS created_at, u.username
+    `SELECT user_hi AS id FROM friendships WHERE user_lo = ? AND status = 'accepted'
+     UNION ALL SELECT user_lo AS id FROM friendships WHERE user_hi = ? AND status = 'accepted'`, [uid, uid]);
+  return rows.map((r) => Number(r.id));
+}
+
+// The database half of uid's social view (spec 2.2): {friends: [{user_id, username, push?}], incoming: [{user_id,
+// username, at}], outgoing: [...], blocked: [{user_id, username, kind}]}. Friends and blocked by username; requests
+// oldest first. push (RJ 497): the push providers that friend's phones are registered with (storage/push.js), left out
+// for a friend with none; the social hub (src/social/hub.js) makes `notify` of it, and adds presence and invites.
+async function socialRows(uid, { db = getDB() } = {}) {
+  const phones = (friend) => `(SELECT GROUP_CONCAT(DISTINCT c.push_provider) FROM user_credentials c
+        WHERE f.status = 'accepted' AND c.user_id = ${friend} AND c.push_address IS NOT NULL AND c.revoked_at IS NULL)`;
+  const [rows] = await db.execute(
+    `SELECT f.user_hi AS other, f.requester_id, f.status, CAST(f.created_at AS CHAR) AS created_at, u.username,
+            ${phones('f.user_hi')} AS push
        FROM friendships f JOIN users u ON u.user_id = f.user_hi WHERE f.user_lo = ?
      UNION ALL
-     SELECT f.user_lo AS other, f.requester_id, f.status, CAST(f.created_at AS CHAR) AS created_at, u.username
+     SELECT f.user_lo AS other, f.requester_id, f.status, CAST(f.created_at AS CHAR) AS created_at, u.username,
+            ${phones('f.user_lo')} AS push
        FROM friendships f JOIN users u ON u.user_id = f.user_lo WHERE f.user_hi = ?`,
     [uid, uid]);
   const friends = [];
@@ -271,7 +284,7 @@ async function socialRows(uid, { db = getDB() } = {}) {
   const outgoing = [];
   for (const r of rows) {
     const entry = { user_id: Number(r.other), username: String(r.username) };
-    if (r.status === 'accepted') friends.push(entry);
+    if (r.status === 'accepted') friends.push(r.push ? { ...entry, push: String(r.push).split(',').sort() } : entry);
     else if (Number(r.requester_id) === uid) outgoing.push({ ...entry, at: secFromSql(r.created_at) });
     else incoming.push({ ...entry, at: secFromSql(r.created_at) });
   }
@@ -286,5 +299,5 @@ async function socialRows(uid, { db = getDB() } = {}) {
 module.exports = {
   FRIEND_LIMIT, OUTGOING_LIMIT, BLOCK_KINDS: KINDS,
   findUserByName, sendFriendRequest, acceptFriendRequest, declineFriendRequest, removeFriend,
-  setBlock, removeBlock, friendRelation, blockedEitherWay, mutedUserIds, blockedRows, socialRows,
+  setBlock, removeBlock, friendRelation, blockedEitherWay, mutedUserIds, blockedRows, friendIds, socialRows,
 };

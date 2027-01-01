@@ -2,12 +2,14 @@
 // RJ 496: storage/friends.js in memory, for the tests that run with no database (the HTTP tests, the hub's). It keeps
 // the real module's rules (one row per pair, the two requests meeting, the caps, a block ending the friendship), which
 // friends.db.test.js holds the real one to. users: uid -> {username, guest?}; deleting an entry is an account's delete.
+// phones (RJ 497): the credentials test/push_fixture.js keeps addresses on.
 const { FRIEND_LIMIT, OUTGOING_LIMIT, BLOCK_KINDS } = require('../src/storage/friends');
 
 function fakeFriends(users = {}) {
   const accounts = new Map(Object.entries(users).map(([k, v]) => [Number(k), { guest: false, ...v }]));
   const rows = new Map(); // 'lo:hi' -> {requester, status, at}
   const blocks = new Map(); // 'a>b' -> {kind, at}
+  const phones = []; // {credential, userId, token, provider, address, at, live}
   const calls = [];
   const key = (a, b) => (a < b ? `${a}:${b}` : `${b}:${a}`);
   const other = (k, uid) => k.split(':').map(Number).find((x) => x !== uid);
@@ -22,7 +24,7 @@ function fakeFriends(users = {}) {
   };
 
   const store = {
-    accounts, rows, blocks, calls, BLOCK_KINDS,
+    accounts, rows, blocks, phones, calls, BLOCK_KINDS,
     deleteAccount(uid) { accounts.delete(uid); live(); },
     async findAccount(uid) {
       const a = accounts.get(uid);
@@ -118,12 +120,16 @@ function fakeFriends(users = {}) {
         if (!k.split(':').map(Number).includes(uid)) continue;
         const o = other(k, uid);
         const entry = { user_id: o, username: name(o) };
-        if (r.status === 'accepted') friends.push(entry);
+        const push = [...new Set(phones.filter((p) => p.userId === o && p.live && p.address).map((p) => p.provider))].sort();
+        if (r.status === 'accepted') friends.push(push.length ? { ...entry, push } : entry);
         else if (r.requester === uid) outgoingRows.push({ ...entry, at: r.at });
         else incoming.push({ ...entry, at: r.at });
       }
       const byAt = (x, y) => x.at - y.at || x.user_id - y.user_id;
       return { friends: friends.sort(byName), incoming: incoming.sort(byAt), outgoing: outgoingRows.sort(byAt), blocked: await store.blockedRows(uid) };
+    },
+    async friendIds(uid) {
+      return [...rows].filter(([k, r]) => r.status === 'accepted' && k.split(':').map(Number).includes(uid)).map(([k]) => other(k, uid));
     },
     // Makes a and b accepted friends directly (a test's setup).
     befriend(a, b) { rows.set(key(a, b), { requester: a, status: 'accepted', at: 0 }); },

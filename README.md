@@ -65,6 +65,8 @@ src/guests/cull.js      the hourly cull of idle guest accounts (RJ 493)
 src/invites/sweep.js    the hourly sweep of expired invites (RJ 458); src/storage/invites.js is the table
 src/social/hub.js       friends' long-poll, presence and in-app invites, in process memory (RJ 496);
                         src/storage/friends.js is the friendships and user_blocks tables
+src/push/               push notifications for lobby invites (RJ 497): the FCM and APNs senders, the keys;
+                        src/storage/push.js is the phones' addresses, on user_credentials
 src/social/partyRoom.js the party room (RJ 614): the WebSocket that relays members' main menu jumps to each other
 web/join/               the invite link site (RJ 458): its values, page, fonts and build; ops/join/publish.sh
                         publishes it to join.riftjumpers.space (infra/README.md, "The invite link site (RJ 458)")
@@ -125,6 +127,7 @@ npm run migrate -- --status      # list applied and pending, change nothing
 | `0011_rj585_accolades.sql` | 3 accolade columns in both accolade tables: `GlovesOff`, `WolvesatBay`, `WhosHouse` (RJ 585) |
 | `0012_friends.sql` | `friendships` and `user_blocks` (RJ 496): "Friends (RJ 496)" |
 | `0013_rj601_shop.sql` | `user_item_unlocks`, `user_items` and `user_loadout`, `user_id` typed from `users.user_id` as 0009's; each cascading on the user's delete, `user_items` on its ledger row and `user_loadout` on its item (RJ 601) |
+| `0014_push.sql` | `user_credentials.push_provider`, `push_address` (unique) and `push_at`, NULL: "Push notifications (RJ 497)" |
 
 **A new accolade** is a migration and nothing else (0008, 0011): a column named by the client's `Accolade.key` (its title
 less every character but a letter) in `user_accolades` -- `int(10) unsigned NOT NULL DEFAULT 0`, its earn count -- and
@@ -179,7 +182,8 @@ section 4: any change to it needs Alex and Kyler.
 - **Sign-in.** `POST /v1/accounts` and a password login at `POST /v1/session` issue a device credential (32 random
   bytes; the database keeps only its SHA-256 in `user_credentials`) and a one-hour session token. A credential restore
   at `/v1/session` issues a session. Logging out revokes one: see "Logging out (RJ 506)" below. To revoke a device by
-  hand, `UPDATE user_credentials SET revoked_at = NOW() WHERE id = ?`.
+  hand, `UPDATE user_credentials SET revoked_at = NOW(), push_provider = NULL, push_address = NULL, push_at = NULL WHERE
+  id = ?` (a revoked row keeps no push address, RJ 497).
 - **Tokens** (`src/auth/tokens.js`): `base64url(payload).base64url(HMAC-SHA256(key bytes, payload part))`, no
   padding, times in seconds. `SESSION_KEY` signs sessions; a dev token is invalid in alpha.
 - **Rate limits** (`server.rate_limits` in config, per minute, in memory): password logins per IP and per account,
@@ -232,6 +236,7 @@ review. The choices made where the spec was silent, also in `src/routes/v1/sessi
   its own (`revoke-credential`). No new code and no new config field.
 - **No admission, and not a multiplayer route.** The app gates (env, api, `min_build`, app maintenance) apply; the
   multiplayer ones don't.
+- **The phone's push address goes with it** (RJ 497), in the same statement.
 - **Only that device is signed out.** The account's other credentials stay live. A session already issued is stateless
   and lives out its hour.
 - **The name.** It sits beside the restore it undoes. `DELETE /v1/session` would name the session, which is stateless,
@@ -920,7 +925,8 @@ section 2; the routes are `src/routes/v1/friends.js`, the tables `src/storage/fr
   which tells the hub after every seat or state change (`onPresence`, a hook, not a timer); else `online` while the
   account holds a poll or has polled in the last 40 s; else `offline`. A 5 s sweep notices accounts going offline and
   invites expiring. All of it is in memory: a brain restart drops held polls and invites and changes every version.
-- **In-app invites:** one per (inviter, invitee), 60 s, a newer one replacing the older; ids are 12 characters of
+- **In-app invites:** one per (inviter, invitee), 60 s, a newer one replacing the older (RJ 497 changes both for a
+  friend whose app is closed: "Push notifications (RJ 497)"); ids are 12 characters of
   base64url. `POST /v1/match/join {mode: "join_user", friend: <user_id>}` (exactly one of `invite` and `friend`, else
   `VALIDATION`) goes where the friend is exactly as an invite link does (a seat, the lobby wait, a follow); a guest is
   `ACCOUNT_REQUIRED`, `flags.invites` off does not refuse it, and it drops the friend's invite to the caller.
@@ -960,6 +966,56 @@ limits, the poll held and released on a real socket, `join_user {friend}`'s outc
 lobby wait, over HTTP too), `test/friends_config.test.js`, and
 `test/friends.db.test.js` (0012, the pair rows, two requests meeting in parallel, the caps, blocks, the cascade, the
 cull, and the routes end to end, with `RJ_TEST_DB`). `ops/db/test/scrub_snapshot.sh` holds the scrub's side.
+
+## Push notifications (RJ 497)
+
+A lobby invite reaches a friend whose game is closed as a notification on their phone. The contract is Wobble Planet
+`specs/push.md`, section 2; the routes are `src/routes/v1/push.js`, the addresses `src/storage/push.js`, the invite's
+rules `src/social/hub.js`, the sending `src/push/`. Everything below is off until `flags.push` is true **and** the brain
+has a provider's key. Choices the contract leaves open are marked `(gap-fill)` in the code or listed here.
+
+- **The address** is what Google or Apple calls that installation of the game, opaque. It lives on the phone's
+  `user_credentials` row (`push_provider`, `push_address`, `push_at`), unique, only while the credential is live.
+  `POST /v1/me/push {credential, provider: "fcm" | "apns", address}` 🔒 keeps it there, in place of any it had and off any
+  other credential; `POST /v1/me/push/off {credential}` deletes it, with no session and whatever the flag says. It is
+  also deleted by a revoke (in the same statement), with the account, and when Google or Apple says it is dead. It is
+  never logged, and never sent to a client.
+- **Refusals** of `/me/push`, in order: the session; `VALIDATION` "Notifications are off right now."
+  (`messages.PUSH_OFF.message` overrides the text) while the flag is off, or, once the body reads, while there is no key
+  for that provider; `VALIDATION` for a credential, provider or address that does not read; `AUTH_INVALID`;
+  `ACCOUNT_REQUIRED` for a guest; `RATE_LIMITED` past 60 an hour (`push-uid`); `AUTH_INVALID` for a credential that is not
+  a live one of the session's account. `/me/push/off`: `VALIDATION`, `RATE_LIMITED` per credential
+  (`push-off-credential`, at the restore's limit).
+- **`notify: true`** on a friend's entry in the view while they are `offline` and can be pushed to; absent otherwise. It is
+  in the version, and a change wakes the friends' held polls (the hub's `pushChanged`).
+- **An invite** to a friend who is offline and can be notified lives 10 min and is pushed once the inviter has been
+  answered. To one who still looks online, it is 60 s as ever; if no poll of theirs arrives within 10 s, their app is
+  closed after all, so it is pushed then and lives 10 min from when it was made. One push per inviter and friend every
+  2 min (in memory: a restart forgets it). While an invite is live and the friend's app has not polled since, a newer one
+  is the same invite renewed, `id` and all, whatever the flag says. The answer's `expires_in` is how long the inviter's
+  app shows SENT: 60, or for a 10 min invite the seconds until another would push, at least the 10 in which another is
+  refused.
+- **A mute is told to nobody.** An invite to a friend who muted the inviter runs every rule above as if its push had
+  gone; only the last look before sending finds the mute, after the answer. Keep it so: nothing in the hub, the route or
+  an answer may read a mute. `test/push_invites.test.js` compares whole transcripts, muted and not.
+- **Sending** (`src/push/index.js`): to every phone of the account, looking again before each try, once signed in (the
+  invite live and unseen, no mute, the address still there, the flag on). What each answer does is the table in
+  `specs/push.md` 2.4: a dead address is deleted; FCM's 500, 503 and 429 and a broken connection are tried again;
+  anything else is an error in the log and the address stays. Google's sign-in follows the same rows as FCM.
+- **The log:** `[push] user <id> <provider>: <outcome>`, one line a send; at boot `[push] keys for ...`, or one warning
+  for a provider that is half set or whose key does not read. Never an address, an inviter's name or a key.
+- **The keys:** `FCM_KEY_FILE`; `APNS_KEY_FILE`, `APNS_KEY_ID`, `APNS_TEAM_ID` (`.env.example`). `infra/push_keys.sh` puts
+  them on the box (infra/README.md, "Push keys"). A brain without them runs as before.
+- **To see a push without a phone:** `test/fake_fcm.js` runs on its own (its header says how): it writes a throwaway key
+  file whose sign-in is itself, takes the brain's messages (`FCM_URL=http://127.0.0.1:<port>`), records each to a file,
+  and answers an error when told to.
+- **Undo:** `flags.push` off in the config document, within 30 s. The columns can stay.
+
+**Tests.** `test/push_invites.test.js` (the invite's table, the 10 s look, the 2 min, the kept id, `notify`, the mute),
+`test/push_send.test.js` (what is sent and what each answer does, against `test/fake_fcm.js` and `test/fake_apns.js`),
+`test/push_http.test.js` (the routes, the invite and the mute over HTTP), `test/push_config.test.js` (the flag, the
+environment, the key files), `test/push_keys_script.test.js` (`infra/push_keys.sh`), and `test/push.db.test.js` (0014 and
+the addresses, with `RJ_TEST_DB`).
 
 ## Parties (RJ 604)
 

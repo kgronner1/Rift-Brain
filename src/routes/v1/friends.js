@@ -27,6 +27,10 @@
 //   registry). A mute changes only the muter's own view: the other is never told.
 // - An in-app invite: NOT_FRIENDS unless accepted friends with no block either way; RATE_LIMITED 60 an hour
 //   (friend-invite-uid) and one a pair per 10 s (friend-invite-pair, the inviter to the invitee: gap-fill).
+//   RJ 497 (Wobble Planet specs/push.md, 2.3; the rules are social/hub.js's, the sending src/push/'s): a friend who is
+//   offline and can be notified is pushed the invite, once the inviter has been answered. expires_in is how long the
+//   inviter's app shows SENT: never less than the pair limit, whose refusal another INVITE would meet (gap-fill).
+//   Nothing in the answer, or in what it waits for, depends on the friend having muted the inviter.
 // - Accept, decline, DELETE /v1/friends and DELETE /v1/blocks: RATE_LIMITED past WRITES_PER_HOUR together
 //   (friend-write-uid; gap-fill: the spec names none; generous, so only a script meets it).
 // - The long-poll: RATE_LIMITED past SOCIAL_POLLS_PER_HOUR (social-poll-uid). Gap-fill, against the spec's 120 an
@@ -173,7 +177,7 @@ function registerFriendRoutes(router, {
     rateLimited(limiter.hit('friend-invite-pair', `${me.user_id}>${to}`, 1, PAIR_INVITE_MS));
     const rel = to === me.user_id ? { friends: false } : await friends.friendRelation(me.user_id, to);
     if (!rel.friends || rel.blocked) fail('NOT_FRIENDS');
-    const invite = social.invite(me.user_id, me.username, to);
+    const invite = social.invite(me.user_id, me.username, to, { canPush: await social.canPush(to) });
     // A block or unfriend that landed between the check and the invite dropped the pair's invites before this one
     // existed: look again now it does, and take it back (its write commits before its route drops anything, so one of
     // the two always sees the other).
@@ -185,7 +189,9 @@ function registerFriendRoutes(router, {
       if (!still) social.dropInvite(me.user_id, to);
     }
     if (!still) fail('NOT_FRIENDS');
-    sendOk(res, { invite });
+    if (match) match.noteInvite(me.user_id);
+    sendOk(res, { invite: { ...invite, expires_in: Math.max(invite.expires_in, PAIR_INVITE_MS / 1000) } });
+    social.pushInvite(me.user_id, to);
   }));
 
   router.get('/me/social', requireSession, flagOn, route(async (req, res) => {
@@ -206,6 +212,7 @@ function registerFriendRoutes(router, {
         const c = req.rjClient;
         match.notePoll(me.user_id, { wire: c.wire, fp: c.fp, party, uname: me.username, guest: me.guest });
       }
+      if (!gone.signal.aborted) social.heard(me.user_id);
       rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
       const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
       if (gone.signal.aborted) return;

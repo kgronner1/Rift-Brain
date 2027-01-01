@@ -32,4 +32,17 @@ function getDB() {
   return pool;
 }
 
-module.exports = { initDB, connectDB, getDB };
+const DEADLOCK_TRIES = 5;
+
+// One statement on its own (no transaction around it), again when it was the one a deadlock rolled back. db: the pool.
+async function executeAgain(db, sql, args) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await db.execute(sql, args);
+    } catch (error) {
+      if (!error || error.code !== 'ER_LOCK_DEADLOCK' || attempt >= DEADLOCK_TRIES) throw error;
+    }
+  }
+}
+
+module.exports = { initDB, connectDB, getDB, executeAgain };
