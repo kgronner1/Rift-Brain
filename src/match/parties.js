@@ -121,6 +121,12 @@ function createParties({ now, windowMs, newId }) {
     if (capable(uid)) apps.get(uid).partyAt = now();
   }
 
+  // <uid>'s app has closed (RJ 632): not one to make a party around until it polls again.
+  function appClosed(uid) {
+    const a = apps.get(uid);
+    if (a) a.partyAt = -Infinity;
+  }
+
   // POST /v1/party/away by <uid>'s app: away until its next poll. A mark already standing keeps its time (the kick is
   // measured from the first). Only a member's app or one with parties is marked. Returns whether the mark is new.
   function markAway(uid) {
@@ -285,7 +291,7 @@ function createParties({ now, windowMs, newId }) {
   }
 
   return {
-    of, member, ledBy, bySlot, notePoll, noteCall, noteInvite, markAway, capable, protocolOf, heardAt, away, awaySince, saw,
+    of, member, ledBy, bySlot, notePoll, noteCall, noteInvite, appClosed, markAway, capable, protocolOf, heardAt, away, awaySince, saw,
     create, add, remove, passLead, end, setExit, clearExit, exitOf, shownExits, prune,
     all() { return parties.values(); },
     get size() { return parties.size; },

@@ -33,6 +33,7 @@
 //   partyLoadout), so {party} carries what each member wears; a read that fails refuses nothing (logged). AUTH_INVALID
 //   when the caller's finds no such account: deleted since the account check above (not while the shop is closed: no
 //   read).
+// - RJ 632: a party made around an inviter with no app open (social.isOpen()) has them `away` from its first moment.
 // - A join that put the caller in a party reads it all again against the members as they are now, as join_user's
 //   recheck does (routes/v1/match.js): a block or unfriend that landed between the first read and the join, or a
 //   member who joined meanwhile with a block against the caller, takes the caller out again (LEAVE's path) and refuses
@@ -76,7 +77,7 @@ function partiesOn(config) {
   return f.parties === true && f.friends === true;
 }
 
-// match: the registry. social: the hub (invitersOf, dropInvite, partyView). friends: storage/friends.js; accounts:
+// match: the registry. social: the hub (invitersOf, dropInvite, partyView, isOpen). friends: storage/friends.js; accounts:
 // {findAccount} (storage/users.js); invites: {findInvite} (storage/invites.js); tests pass their own.
 function registerPartyRoutes(router, {
   requireSession, config, limiter, rateLimited, now = () => Date.now(), match, social, friends = friendStore,
@@ -112,6 +113,7 @@ function registerPartyRoutes(router, {
       if (await friends.blockedEitherWay(me.user_id, invite.user_id)) fail('INVITE_INVALID');
       inviter = { uid: invite.user_id, uname: invite.username };
     }
+    inviter.open = social.isOpen(inviter.uid);
 
     // Outside the registry's lock: a block between the caller and any member of <uids> but the inviter (the inviter's
     // relation is read just above, and again after the join).

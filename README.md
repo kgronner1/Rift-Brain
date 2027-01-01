@@ -1079,6 +1079,13 @@ restart ends every party. Choices the spec leaves open are marked `(gap-fill)` i
   the two when the mark came once they were away by silence; never from before they joined) is removed at the sweep,
   `inactive`. A poll refused `RATE_LIMITED` is still word from the app. A member who never saw their party (the
   leader it was made around, with no poll since) gets no `party_exit` when it ends.
+  A party made around an inviter with no app open (no poll held, none in the last 5 s: the hub's `isOpen()`) has them away
+  from its first moment (RJ 632).
+- **Closing the game** (RJ 632; specs/friends.md, 2.11): `POST /v1/me/closed` 🔒 `{}` -> `{}`, from an app that is closing
+  or whose player logs out, a guest's too, flags or not; 300 an hour (`closed-uid`). Unless another of the account's apps
+  (`X-RJ-Install`) polled in the last 40 s: offline at once, the in-app invites they have out withdrawn (the hub's
+  `closed()`), out of their party as by LEAVE, and no party made around them until they poll again. Best effort: the
+  client never sends it twice, and the away kick and the 40 s stand for an app that said nothing.
 - **Leaving:** LEAVE; KICK (`kicked`, `by` the leader's name; a seat of their own stays theirs); the away kick; a block
   between two members (the blocker goes, unless they lead, then the blocked one; `removed`; a mute is no block); the end
   of a friendship (a member who came by that friend's in-app invite; `removed`); an account's delete. A leader leaving

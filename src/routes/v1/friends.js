@@ -216,7 +216,9 @@ function registerFriendRoutes(router, {
       rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
       const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
       if (gone.signal.aborted) return;
-      const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal, party });
+      const data = await social.poll(me.user_id, {
+        since, waitSec: req.query.wait, signal: gone.signal, party, install: req.rjClient.install,
+      });
       if (data === null || gone.signal.aborted) return;
       sendOk(res, data);
     } finally {

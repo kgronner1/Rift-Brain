@@ -5,7 +5,8 @@
 // outside the registry's lock and again after the join (a block racing it); POST /v1/party/leave, kick, return and
 // away; GET /v1/me/social?party=1 (a guest's view, the party, party_exit, a held poll woken for a non-friend);
 // join_party, PARTY_AWAY and a party's LOBBY_FULL through /v1/match/join; and a block, an unfriend and an account
-// deletion taking members out. RJ 612: each member's `loadout` (read at the join, the leader's at the party's making),
+// deletion taking members out. RJ 632: POST /v1/me/closed, and an inviter with no app open away from the party's first
+// moment. RJ 612: each member's `loadout` (read at the join, the leader's at the party's making),
 // an equip over PUT /v1/me/loadout waking the other members' held polls, a refused equip changing nothing. The stores
 // are test fakes (friends_fixture.js, an invite store and a shop store); parties.db.test.js drives the real ones.
 const test = require('node:test');
@@ -18,6 +19,7 @@ const { createSocialHub } = require('../src/social/hub');
 const { newInviteId } = require('../src/storage/invites');
 const { JOINS_PER_HOUR, LEAVES_PER_HOUR, AWAYS_PER_HOUR } = require('../src/routes/v1/party');
 const { SOCIAL_POLLS_PER_HOUR } = require('../src/routes/v1/friends');
+const { CLOSES_PER_HOUR } = require('../src/routes/v1/me');
 const { ADMITTED_HOLD_MS, SEAT_RESERVATION_MS } = require('../src/match/registry');
 const { SLOTS } = require('../src/contract/shop');
 const { SESSION_KEY, JOIN_KEY, FP_A, FP_B, ENV, makeRegistry, beat, quietLogger } = require('./match_fixture');
@@ -149,12 +151,13 @@ async function start(t, { flags = {} } = {}) {
   const kick = (uid, target) => call('POST', '/v1/party/kick', { uid, body: { user_id: target } });
   const back = (uid) => call('POST', '/v1/party/return', { uid, body: {} });
   const away = (uid) => call('POST', '/v1/party/away', { uid, body: {} });
+  const close = (uid, hdr = {}) => call('POST', '/v1/me/closed', { uid, body: {}, hdr });
   const matchJoin = (uid, b) => call('POST', '/v1/match/join', { uid, body: b });
   const mint = async (uid) => ok(await call('POST', '/v1/me/invites', { uid })).invite.id;
   const inviteFriend = async (from, to) => ok(await call('POST', `/v1/friends/${to}/invite`, { uid: from }));
   const equip = (uid, slot, itemId) => call('PUT', '/v1/me/loadout', { uid, body: { slot, item_id: itemId } });
   return {
-    ...m, call, poll, join, leave, kick, back, away, matchJoin, mint, inviteFriend, equip, friends, invites, social, shop,
+    ...m, call, poll, join, leave, kick, back, away, close, matchJoin, mint, inviteFriend, equip, friends, invites, social, shop,
   };
 }
 
@@ -690,4 +693,140 @@ test('DELETE /v1/me: a member leaves; a leader\'s passes the lead; a party left 
   assert.equal(s.reg.parties.size, 0);
   assert.equal(ok(await s.poll(9)).party_exit.reason, 'ended');
   await tick();
+});
+
+const friendOf = (r, uid) => ok(r).friends.find((f) => f.user_id === uid);
+const heldPolls = async (s, n) => {
+  for (let i = 0; i < 100 && s.social.held.size < n; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(s.social.held.size, n, 'the measurement: held');
+};
+const SECOND_APP = { 'X-RJ-Install': 'another-phone' };
+
+test('POST /v1/me/closed: the party is left at once and the lead passes; a party of two ends for the other', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const link = await s.mint(7);
+  ok(await s.join(8, { invite: link }));
+  ok(await s.join(9, { invite: link }));
+  for (const uid of [8, 9]) ok(await s.poll(uid));
+  assert.deepEqual(ok(await s.close(7)), {});
+  let v = ok(await s.poll(8));
+  assert.deepEqual([v.party.leader, v.party.members.map((m) => m.user_id)], [8, [8, 9]]);
+  ok(await s.close(9));
+  v = ok(await s.poll(8));
+  assert.deepEqual([v.party, v.party_exit.reason], [null, 'ended']);
+});
+
+test('POST /v1/me/closed: offline to friends at once, a held poll of theirs woken; a held poll of the closing app is answered', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  const theirs = ok(await s.poll(8));
+  const mine = ok(await s.poll(7));
+  assert.equal(theirs.friends[0].presence, 'online');
+  const held7 = s.poll(7, `?party=1&wait=25&since=${mine.version}`);
+  const held8 = s.poll(8, `?party=1&wait=25&since=${theirs.version}`);
+  await heldPolls(s, 2);
+  ok(await s.close(7));
+  assert.equal(friendOf(await held8, 7).presence, 'offline');
+  ok(await held7);
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'offline', 'the poll answered is no sign of life');
+  ok(await s.poll(7));
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'online', 'back: a poll is');
+});
+
+test('POST /v1/me/closed: the invites out are withdrawn, those in are not; a link makes no party around them', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  s.friends.befriend(7, 9);
+  for (const uid of [7, 8, 9]) ok(await s.poll(uid));
+  await s.inviteFriend(7, 8);
+  await s.inviteFriend(9, 7);
+  const link = await s.mint(7);
+  ok(await s.close(7));
+  assert.deepEqual(ok(await s.poll(8)).invites, []);
+  assertError(await s.join(8, { friend: 7 }), 'INVITE_INVALID');
+  assert.deepEqual(s.social.invitersOf(7), [9]);
+  assert.deepEqual(ok(await s.join(8, { invite: link })), { party: null });
+  assert.equal(s.reg.parties.size, 0);
+  ok(await s.poll(7));
+  assert.equal(ok(await s.join(8, { invite: link })).party.leader, 7, 'and again once they are back');
+});
+
+test('POST /v1/me/closed with another app of the account open changes nothing; once that one is gone 40 s, or closed, it does', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7, '?party=1', SECOND_APP));
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  await s.inviteFriend(7, 8);
+  ok(await s.join(8, { friend: 7 }));
+  s.advance(39 * 1000);
+  ok(await s.close(7));
+  assert.equal(ok(await s.poll(8)).party.leader, 7);
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'online');
+  ok(await s.close(7, SECOND_APP));
+  const v = ok(await s.poll(8));
+  assert.deepEqual([v.party, friendOf({ body: { result: 'ok', data: v } }, 7).presence], [null, 'offline']);
+
+  ok(await s.poll(7, '?party=1', SECOND_APP));
+  s.advance(30 * 1000);
+  ok(await s.poll(7));
+  s.advance(10 * 1000);
+  ok(await s.close(7));
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'offline', 'the other app was last heard from 40 s ago');
+});
+
+test('POST /v1/me/closed: a session, a guest too, flags off too; limited per account (closed-uid)', async (t) => {
+  const s = await start(t, { flags: { parties: false, friends: false } });
+  assertError(await s.call('POST', '/v1/me/closed', { uid: 0, body: {} }), 'AUTH_REQUIRED');
+  for (let i = 0; i < CLOSES_PER_HOUR; i++) assert.deepEqual(ok(await s.close(20)), {});
+  assertError(await s.close(20), 'RATE_LIMITED');
+  ok(await s.close(8));
+});
+
+test('a party made around an inviter with no app open: away from its first moment, until their next poll; else not', async (t) => {
+  for (const by of ['friend', 'link']) {
+    const s = await start(t);
+    s.friends.befriend(7, 8);
+    ok(await s.poll(7));
+    const invite = by === 'link' ? { invite: await s.mint(7) } : { friend: 7 };
+    if (by === 'friend') await s.inviteFriend(7, 8);
+    s.advance(5 * 1000);
+    const p = ok(await s.join(8, invite)).party;
+    assert.deepEqual(p.members.map((m) => m.away), [true, false], by);
+    ok(await s.poll(7));
+    assert.deepEqual(ok(await s.poll(8)).party.members.map((m) => m.away), [false, false], by);
+
+    ok(await s.leave(8));
+    if (by === 'friend') {
+      s.advance(10 * 1000);
+      ok(await s.poll(7));
+      await s.inviteFriend(7, 8);
+    }
+    s.advance(4 * 1000);
+    assert.deepEqual(ok(await s.join(8, invite)).party.members.map((m) => m.away), [false, false], `${by}: between polls`);
+    ok(await s.leave(8));
+    const v = ok(await s.poll(7));
+    const held = s.poll(7, `?party=1&wait=25&since=${v.version}`);
+    await heldPolls(s, 1);
+    if (by === 'friend') s.social.invite(7, 'nova', 8);
+    s.advance(20 * 1000);
+    assert.deepEqual(ok(await s.join(8, invite)).party.members.map((m) => m.away), [false, false], `${by}: a held poll`);
+    await held;
+  }
+});
+
+test('the away kick of a leader away from the first moment is counted from the party\'s making', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  const link = await s.mint(7);
+  s.advance(100 * 1000);
+  ok(await s.join(8, { invite: link }));
+  for (const [ms, there] of [[119 * 1000, true], [1000, false]]) {
+    s.advance(ms);
+    ok(await s.poll(8));
+    s.reg.sweep();
+    assert.equal(ok(await s.poll(8)).party !== null, there, `${ms}`);
+  }
 });
