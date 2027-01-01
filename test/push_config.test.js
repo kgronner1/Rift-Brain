@@ -1,6 +1,6 @@
 'use strict';
-// RJ 497's settings (Wobble Planet specs/push.md, 2.6): flags.push in both remote config readers and both sources,
-// default false, and it needs flags.friends; messages.PUSH_OFF; the push keys' environment variables, each provider on
+// RJ 497's settings (Wobble Planet specs/push.md, 2.6): flags.push in both remote config readers and both sources (on for
+// dev only), default false, and it needs flags.friends; messages.PUSH_OFF; the push keys' environment variables, each provider on
 // its own, where anything half set or unreadable is one warning and never an EnvError.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -22,11 +22,11 @@ const problems = (fn, env = 'dev') => {
   return validateDocument(d, { env }).problems;
 };
 
-test('flags.push: false in both sources and the compiled defaults', () => {
+test('flags.push: on in dev\'s source, off in alpha\'s and in the compiled defaults', () => {
   assert.ok(FLAG_NAMES.includes('push'));
-  for (const env of ['dev', 'alpha']) {
+  for (const [env, on] of [['dev', true], ['alpha', false]]) {
     const d = good(env);
-    assert.equal(d.flags.push, false, env);
+    assert.equal(d.flags.push, on, env);
     assert.deepEqual(validateDocument(d, { env }).problems, [], env);
     assert.equal(defaultView(env).flags.push, false, env);
   }
