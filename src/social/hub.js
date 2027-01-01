@@ -44,6 +44,9 @@
 //   the invites it has out, unless another app of the account is open (another install polled within ONLINE_MS). A poll
 //   of the closing app's still held is answered; one still reading counts as overtaken. isOpen(uid): an app of theirs
 //   holds a poll, or had one within OPEN_GRACE_MS (between one poll and the next).
+//   A request of the closing app's that was still at the database must not put the player back: its route takes
+//   closeMark() before its first await, and asks closedSince(uid, mark) after the last (given the install: whether that
+//   app closed, the account's last or not).
 // - Friends' lobbies (RJ 602, spec 2.8): a friend in a lobby or a match carries `lobby`, the match registry's
 //   lobbyOf() without its members, and `invited`: whether a player seated there has a live invite out to the viewer
 //   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
@@ -70,6 +73,7 @@ const { NO_PUSH } = require('../push');
 const WAIT_CAP_SEC = 25;
 const ONLINE_MS = 40 * 1000;
 const OPEN_GRACE_MS = 5 * 1000;
+const CLOSE_KEPT_MS = 60 * 1000;
 const INVITE_TTL_MS = 60 * 1000;
 const PUSHED_INVITE_TTL_MS = 10 * 60 * 1000;
 const PUSH_EVERY_MS = 2 * 60 * 1000;
@@ -126,6 +130,8 @@ function createSocialHub({
   const pushedAt = new Map(); // `${from}>${to}` -> when that pair's last push went, or would have but for a mute
   const gen = new Map(); // uid -> how many database changes the hub has heard of (a read that raced one reads again)
   const seq = new Map(); // uid -> the number of the account's newest poll
+  const closes = new Map(); // uid (its last app), `${uid}/${install}` -> {n, at} of the latest close (RJ 632)
+  let closeCount = 0;
   let sweepTimer = null;
   let pushable = push.providers().join();
 
@@ -154,14 +160,26 @@ function createSocialHub({
     return held.has(uid) || (seen.has(uid) && now() - seen.get(uid) < OPEN_GRACE_MS);
   }
 
+  const closeMark = () => closeCount;
+
+  function closedSince(uid, mark, install = null) {
+    const c = closes.get(install === null ? `${uid}` : `${uid}/${install}`);
+    return !!c && c.n > mark;
+  }
+
+  function noteClose(key) {
+    closes.set(key, { n: ++closeCount, at: now() });
+  }
+
   // RJ 632: <uid>'s app <install> says it is closing. Returns whether it was the account's last one open.
   function closed(uid, install = '') {
+    noteClose(`${uid}/${install}`);
     const e = held.get(uid);
     if (e && e.install === install) answer(e, SUPERSEDED_POLL_AFTER_MS);
     const apps = installs.get(uid) || new Map();
     apps.delete(install);
     for (const at of apps.values()) if (now() - at < ONLINE_MS) return false;
-    seq.set(uid, (seq.get(uid) || 0) + 1);
+    noteClose(`${uid}`);
     seen.delete(uid);
     installs.delete(uid);
     for (const [k, inv] of invites) {
@@ -314,9 +332,11 @@ function createSocialHub({
   // outgoing, blocked, invites}, and with party (RJ 604: the poll's party=1) `party`, and `party_exit` when there is
   // one), or null when `signal` aborted while it was held (the client went away). waitSec: the client's `wait` (clamped
   // here). install: which of the account's apps it is (X-RJ-Install). Rejects when the database read fails.
-  async function poll(uid, { since = null, waitSec = 0, signal = null, party = false, install = '' } = {}) {
+  async function poll(uid, { since = null, waitSec = 0, signal = null, party = false, install = '', mark = closeMark() } = {}) {
     // Gone before it began: it neither counts as activity nor takes the account's held poll from another device.
     if (signal && signal.aborted) return null;
+    const late = () => closedSince(uid, mark, install);
+    if (late()) return answerBody(buildView(uid, (await readRows(uid)).rows, party), SUPERSEDED_POLL_AFTER_MS);
     const mine = (seq.get(uid) || 0) + 1;
     seq.set(uid, mine);
     heard(uid);
@@ -325,8 +345,8 @@ function createSocialHub({
     if (older) answer(older, SUPERSEDED_POLL_AFTER_MS);
 
     const { rows, g } = await readRows(uid);
-    // A newer poll came while this one read: this is the older one now.
-    if (seq.get(uid) !== mine) return answerBody(buildView(uid, rows, party), SUPERSEDED_POLL_AFTER_MS);
+    // A newer poll came while this one read: this is the older one now. Or its app closed.
+    if (seq.get(uid) !== mine || late()) return answerBody(buildView(uid, rows, party), SUPERSEDED_POLL_AFTER_MS);
     if (signal && signal.aborted) {
       touch(uid, install);
       return null;
@@ -560,6 +580,7 @@ function createSocialHub({
     for (const m of [gen, seq]) for (const uid of m.keys()) if (!held.has(uid) && !seen.has(uid)) m.delete(uid);
     if (lapsed.length) presenceChanged(lapsed);
     for (const [k, at] of pushedAt) if (t - at >= PUSH_EVERY_MS) pushedAt.delete(k);
+    for (const [k, c] of closes) if (t - c.at >= CLOSE_KEPT_MS) closes.delete(k); // no request runs that long
     const can = push.providers().join();
     if (can !== pushable) {
       pushable = can;
@@ -568,7 +589,7 @@ function createSocialHub({
   }
 
   return {
-    poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait, closed, isOpen,
+    poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait, closed, closeMark, closedSince, isOpen,
     epoch, partyChanged, partyView, canPush: push.canPush, pushInvite, heard, pushChanged,
     start() {
       if (!sweepTimer) {
@@ -592,6 +613,7 @@ function createSocialHub({
     get invites() { return invites; },
     get online() { return online; },
     get counts() { return { gen: gen.size, seq: seq.size, seen: seen.size }; },
+    get closes() { return closes; },
     get pushedAt() { return pushedAt; },
   };
 }

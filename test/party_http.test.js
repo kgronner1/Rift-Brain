@@ -777,6 +777,96 @@ test('POST /v1/me/closed with another app of the account open changes nothing; o
   assert.equal(friendOf(await s.poll(8), 7).presence, 'offline', 'the other app was last heard from 40 s ago');
 });
 
+// The next call of store.<name> waits, and its answer with it: {reached: a promise, let(): goes on}.
+function holdNext(store, name) {
+  const was = store[name];
+  let reach;
+  let letGo;
+  const reached = new Promise((r) => { reach = r; });
+  const gate = new Promise((r) => { letGo = r; });
+  store[name] = async (...a) => {
+    store[name] = was;
+    const r = await was.apply(store, a);
+    reach();
+    await gate;
+    return r;
+  };
+  return { reached, let: () => letGo() };
+}
+
+test('POST /v1/me/closed overtaking a party/join still at the database: the joiner is in no party', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  await s.inviteFriend(7, 8);
+  // Before the join, and with the join's own read (the loadouts) under way.
+  for (const [store, name] of [[s.friends, 'friendRelation'], [s.shop, 'getLoadout']]) {
+    const h = holdNext(store, name);
+    const joining = s.join(8, { friend: 7 });
+    await h.reached;
+    ok(await s.close(8));
+    h.let();
+    assertError(await joining, 'INVITE_INVALID', name);
+    const v = ok(await s.poll(7));
+    assert.deepEqual([v.party, friendOf({ body: { result: 'ok', data: v } }, 8).presence], [null, 'offline'], name);
+    assert.equal(s.reg.parties.size, 0, name);
+  }
+  ok(await s.poll(8));
+  assert.equal(ok(await s.join(8, { friend: 7 })).party.leader, 7, 'the invite stands for when they are back');
+});
+
+test('POST /v1/me/closed overtaking an invite still at the database: no invite is left', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  const h = holdNext(s.friends, 'friendRelation');
+  const inviting = s.call('POST', '/v1/friends/8/invite', { uid: 7 });
+  await h.reached;
+  ok(await s.close(7));
+  h.let();
+  assertError(await inviting, 'NOT_FRIENDS');
+  assert.equal(s.social.invites.size, 0);
+});
+
+test('POST /v1/me/closed overtaking a poll of that app still at the database: offline all the same; another app\'s poll counts', async (t) => {
+  const s = await start(t);
+  s.friends.befriend(7, 8);
+  ok(await s.poll(7));
+  ok(await s.poll(8));
+  for (const name of ['findAccount', 'socialRows']) {
+    const h = holdNext(s.friends, name);
+    const polling = s.poll(7);
+    await h.reached;
+    ok(await s.close(7));
+    h.let();
+    ok(await polling);
+    assert.equal(friendOf(await s.poll(8), 7).presence, 'offline', name);
+    assert.equal(s.reg.parties.capable(7), false, name);
+    ok(await s.poll(7));
+    assert.equal(friendOf(await s.poll(8), 7).presence, 'online', `${name}: the next poll is a sign of life`);
+  }
+  const h = holdNext(s.friends, 'findAccount');
+  const polling = s.poll(7, '?party=1', SECOND_APP);
+  await h.reached;
+  ok(await s.close(7));
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'offline');
+  h.let();
+  ok(await polling);
+  assert.equal(friendOf(await s.poll(8), 7).presence, 'online');
+});
+
+test('closes are forgotten after a minute', async (t) => {
+  const s = await start(t);
+  ok(await s.poll(7));
+  ok(await s.close(7));
+  assert.equal(s.social.closes.size, 2);
+  s.advance(61 * 1000);
+  s.social.sweep();
+  assert.equal(s.social.closes.size, 0);
+});
+
 test('POST /v1/me/closed: a session, a guest too, flags off too; limited per account (closed-uid)', async (t) => {
   const s = await start(t, { flags: { parties: false, friends: false } });
   assertError(await s.call('POST', '/v1/me/closed', { uid: 0, body: {} }), 'AUTH_REQUIRED');
