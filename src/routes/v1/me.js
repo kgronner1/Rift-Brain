@@ -6,6 +6,13 @@
 //   DELETE /v1/me                    {password}                       -> {}   (RJ 473: the account's hard delete)
 //   POST   /v1/me/upgrade            {username, email, password}      -> {user:{id, username, guest:false}}   (RJ 493)
 //   POST   /v1/me/payload/credit     {entries:[{ref, source, amount}]} -> {balance, earned_alltime, entries}  (RJ 587)
+//   POST   /v1/me/closed             {}                               -> {}   (RJ 632: the app is closing)
+//
+// POST /v1/me/closed (Wobble Planet specs/friends.md, 2.11): the caller's app (X-RJ-Install) is closing, or its player is
+// logging out. Unless another app of the account is open, they go offline at once, the in-app invites they have out are
+// withdrawn (social hub, closed()), and they leave their party (the registry, appClosed()). ok {} either way, a guest too,
+// whatever the flags; no database read, so a gone account is ok {} as well. RATE_LIMITED past CLOSES_PER_HOUR
+// (closed-uid, gap-fill: as generous as party/leave's).
 //
 // A session is stateless, so it outlives a deleted account by up to an hour: the writes (the two syncs, the player
 // card and, RJ 587, the payload credit) first check that the account still exists and answer AUTH_INVALID, writing
@@ -52,6 +59,8 @@ const { openCatalog } = require('../../contract/shop');
 
 const WRONG_PASSWORD = "That password isn't right.";
 const HAS_LOGIN = 'This account already has a login.';
+const HOUR_MS = 60 * 60 * 1000;
+const CLOSES_PER_HOUR = 300;
 
 // accounts: { userExists, findAccount, verifyUserPassword, deleteUser, upgradeGuest } (storage/users.js); tests pass
 // their own.
@@ -106,6 +115,15 @@ function registerMeRoutes(router, {
     sendOk(res, { equipped_accolade_key: r.equipped_accolade_key });
   }));
 
+  router.post('/me/closed', requireSession, route(async (req, res) => {
+    const { uid } = req.session;
+    rateLimited(limiter.hit('closed-uid', String(uid), CLOSES_PER_HOUR, HOUR_MS));
+    const last = !social || social.closed(uid, req.rjClient.install);
+    log.info(`[social] user ${uid}'s app closed${last ? '' : '; another of theirs is open'}`);
+    if (last && match) await match.appClosed(uid);
+    sendOk(res, {});
+  }));
+
   router.delete('/me', requireSession, route(async (req, res) => {
     const { password } = body(req);
     const uid = req.session.uid;
@@ -145,4 +163,4 @@ function registerMeRoutes(router, {
   }));
 }
 
-module.exports = { registerMeRoutes };
+module.exports = { registerMeRoutes, CLOSES_PER_HOUR };

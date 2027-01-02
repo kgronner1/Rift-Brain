@@ -40,6 +40,13 @@
 //     the seconds until another would push again.
 //   * Nothing here knows of a mute. The pusher looks for one just before it sends, so an invite to a friend who muted
 //     the inviter runs every rule above, clock and answer included, as if its push had gone.
+// - An app that closes (RJ 632, spec 2.11): closed(uid, install) ends the account's 40 s of `online` at once and withdraws
+//   the invites it has out, unless another app of the account is open (another install polled within ONLINE_MS). A poll
+//   of the closing app's still held is answered; one still reading counts as overtaken. isOpen(uid): an app of theirs
+//   holds a poll, or had one within OPEN_GRACE_MS (between one poll and the next).
+//   A request of the closing app's that was still at the database must not put the player back: its route takes
+//   closeMark() before its first await, and asks closedSince(uid, mark) after the last (given the install: whether that
+//   app closed, the account's last or not).
 // - Friends' lobbies (RJ 602, spec 2.8): a friend in a lobby or a match carries `lobby`, the match registry's
 //   lobbyOf() without its members, and `invited`: whether a player seated there has a live invite out to the viewer
 //   (what lets them into an INVITE ONLY lobby). The registry's hook hears a lobby's change as a presence change.
@@ -65,6 +72,8 @@ const { NO_PUSH } = require('../push');
 
 const WAIT_CAP_SEC = 25;
 const ONLINE_MS = 40 * 1000;
+const OPEN_GRACE_MS = 5 * 1000;
+const CLOSE_KEPT_MS = 60 * 1000;
 const INVITE_TTL_MS = 60 * 1000;
 const PUSHED_INVITE_TTL_MS = 10 * 60 * 1000;
 const PUSH_EVERY_MS = 2 * 60 * 1000;
@@ -111,8 +120,9 @@ function createSocialHub({
   store = friendStore, presenceOf = () => null, lobbyOf = () => null, partyOf = () => null, partyExitOf = () => null,
   partyMates = () => null, push = NO_PUSH, now = () => Date.now(), logger = log, epoch = newEpoch(), timers = REAL_TIMERS,
 } = {}) {
-  const held = new Map(); // uid -> {uid, since, rows, ids, readGen, party, resolve, timer, signal, onAbort}
+  const held = new Map(); // uid -> {uid, install, since, rows, ids, readGen, party, resolve, timer, signal, onAbort}
   const seen = new Map(); // uid -> ms of the account's last poll activity
+  const installs = new Map(); // uid -> Map(install -> ms of that app's last poll activity) (RJ 632)
   const online = new Set(); // uids last reported online, so going offline is noticed
   // `${from}>${to}` -> {id, from, fromName, to, createdAt, expiresAt, heard: the invitee's app has polled since, due: its
   // push goes once the inviter is answered, timer: the CLOSED_APP_MS look}
@@ -120,6 +130,8 @@ function createSocialHub({
   const pushedAt = new Map(); // `${from}>${to}` -> when that pair's last push went, or would have but for a mute
   const gen = new Map(); // uid -> how many database changes the hub has heard of (a read that raced one reads again)
   const seq = new Map(); // uid -> the number of the account's newest poll
+  const closes = new Map(); // uid (its last app), `${uid}/${install}` -> {n, at} of the latest close (RJ 632)
+  let closeCount = 0;
   let sweepTimer = null;
   let pushable = push.providers().join();
 
@@ -134,12 +146,49 @@ function createSocialHub({
   }
 
   // A poll of <uid> arrived, was answered or closed.
-  function touch(uid) {
+  function touch(uid, install) {
     seen.set(uid, now());
+    if (!installs.has(uid)) installs.set(uid, new Map());
+    installs.get(uid).set(install, now());
     if (!online.has(uid)) {
       online.add(uid);
       presenceChanged([uid]);
     }
+  }
+
+  function isOpen(uid) {
+    return held.has(uid) || (seen.has(uid) && now() - seen.get(uid) < OPEN_GRACE_MS);
+  }
+
+  const closeMark = () => closeCount;
+
+  function closedSince(uid, mark, install = null) {
+    const c = closes.get(install === null ? `${uid}` : `${uid}/${install}`);
+    return !!c && c.n > mark;
+  }
+
+  function noteClose(key) {
+    closes.set(key, { n: ++closeCount, at: now() });
+  }
+
+  // RJ 632: <uid>'s app <install> says it is closing. Returns whether it was the account's last one open.
+  function closed(uid, install = '') {
+    noteClose(`${uid}/${install}`);
+    const e = held.get(uid);
+    if (e && e.install === install) answer(e, SUPERSEDED_POLL_AFTER_MS);
+    const apps = installs.get(uid) || new Map();
+    apps.delete(install);
+    for (const at of apps.values()) if (now() - at < ONLINE_MS) return false;
+    noteClose(`${uid}`);
+    seen.delete(uid);
+    installs.delete(uid);
+    for (const [k, inv] of invites) {
+      if (inv.from !== uid) continue;
+      forget(k);
+      wakeInvitee(inv.to);
+    }
+    if (online.delete(uid)) presenceChanged([uid]);
+    return true;
   }
 
   // --- the view ----------------------------------------------------------------------------------------------------
@@ -245,14 +294,14 @@ function createSocialHub({
 
   function answer(entry, pollAfterMs = 0) {
     if (!unhold(entry)) return;
-    touch(entry.uid);
+    touch(entry.uid, entry.install);
     entry.resolve(answerBody(buildView(entry.uid, entry.rows, entry.party), pollAfterMs));
   }
 
   // The client went away: nothing is sent.
   function release(entry) {
     if (!unhold(entry)) return;
-    touch(entry.uid);
+    touch(entry.uid, entry.install);
     entry.resolve(null);
   }
 
@@ -282,32 +331,34 @@ function createSocialHub({
   // GET /v1/me/social for account <uid>. Resolves the answer's data ({version, poll_after_ms, friends, incoming,
   // outgoing, blocked, invites}, and with party (RJ 604: the poll's party=1) `party`, and `party_exit` when there is
   // one), or null when `signal` aborted while it was held (the client went away). waitSec: the client's `wait` (clamped
-  // here). Rejects when the database read fails.
-  async function poll(uid, { since = null, waitSec = 0, signal = null, party = false } = {}) {
+  // here). install: which of the account's apps it is (X-RJ-Install). Rejects when the database read fails.
+  async function poll(uid, { since = null, waitSec = 0, signal = null, party = false, install = '', mark = closeMark() } = {}) {
     // Gone before it began: it neither counts as activity nor takes the account's held poll from another device.
     if (signal && signal.aborted) return null;
+    const late = () => closedSince(uid, mark, install);
+    if (late()) return answerBody(buildView(uid, (await readRows(uid)).rows, party), SUPERSEDED_POLL_AFTER_MS);
     const mine = (seq.get(uid) || 0) + 1;
     seq.set(uid, mine);
     heard(uid);
-    touch(uid);
+    touch(uid, install);
     const older = held.get(uid);
     if (older) answer(older, SUPERSEDED_POLL_AFTER_MS);
 
     const { rows, g } = await readRows(uid);
-    // A newer poll came while this one read: this is the older one now.
-    if (seq.get(uid) !== mine) return answerBody(buildView(uid, rows, party), SUPERSEDED_POLL_AFTER_MS);
+    // A newer poll came while this one read: this is the older one now. Or its app closed.
+    if (seq.get(uid) !== mine || late()) return answerBody(buildView(uid, rows, party), SUPERSEDED_POLL_AFTER_MS);
     if (signal && signal.aborted) {
-      touch(uid);
+      touch(uid, install);
       return null;
     }
     const view = buildView(uid, rows, party);
     const wait = clampWait(waitSec);
     if (since !== view.version || wait === 0) {
-      touch(uid);
+      touch(uid, install);
       return answerBody(view, since === view.version ? UNHELD_POLL_AFTER_MS : 0);
     }
     return new Promise((resolve) => {
-      const entry = { uid, since, rows, ids: idsOf(rows), readGen: g, party, resolve, timer: null, signal, onAbort: null };
+      const entry = { uid, install, since, rows, ids: idsOf(rows), readGen: g, party, resolve, timer: null, signal, onAbort: null };
       held.set(uid, entry);
       entry.timer = timers.set(() => answer(entry), wait * 1000);
       if (signal) {
@@ -491,6 +542,7 @@ function createSocialHub({
     }
     for (const e of held.values()) if (e.ids.has(uid)) touched.push(e.uid);
     seen.delete(uid);
+    installs.delete(uid);
     seq.delete(uid);
     changed(touched);
   }
@@ -519,11 +571,16 @@ function createSocialHub({
     for (const [uid, at] of seen) {
       if (!held.has(uid) && t - at >= ONLINE_MS) seen.delete(uid);
     }
+    for (const [uid, apps] of installs) {
+      for (const [i, at] of apps) if (t - at >= ONLINE_MS) apps.delete(i);
+      if (!apps.size) installs.delete(uid);
+    }
     // A change counter or poll number matters only while the account polls (a read under way, a held poll): the rest
     // go, so a write naming any account (a block, a request) leaves nothing behind for long.
     for (const m of [gen, seq]) for (const uid of m.keys()) if (!held.has(uid) && !seen.has(uid)) m.delete(uid);
     if (lapsed.length) presenceChanged(lapsed);
     for (const [k, at] of pushedAt) if (t - at >= PUSH_EVERY_MS) pushedAt.delete(k);
+    for (const [k, c] of closes) if (t - c.at >= CLOSE_KEPT_MS) closes.delete(k); // no request runs that long
     const can = push.providers().join();
     if (can !== pushable) {
       pushable = can;
@@ -532,7 +589,7 @@ function createSocialHub({
   }
 
   return {
-    poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait,
+    poll, changed, presenceChanged, invite, invitersOf, dropInvite, pairEnded, userDeleted, sweep, presence, clampWait, closed, closeMark, closedSince, isOpen,
     epoch, partyChanged, partyView, canPush: push.canPush, pushInvite, heard, pushChanged,
     start() {
       if (!sweepTimer) {
@@ -556,11 +613,12 @@ function createSocialHub({
     get invites() { return invites; },
     get online() { return online; },
     get counts() { return { gen: gen.size, seq: seq.size, seen: seen.size }; },
+    get closes() { return closes; },
     get pushedAt() { return pushedAt; },
   };
 }
 
 module.exports = {
-  createSocialHub, clampWait, WAIT_CAP_SEC, ONLINE_MS, INVITE_TTL_MS, PUSHED_INVITE_TTL_MS, PUSH_EVERY_MS,
+  createSocialHub, clampWait, WAIT_CAP_SEC, ONLINE_MS, OPEN_GRACE_MS, INVITE_TTL_MS, PUSHED_INVITE_TTL_MS, PUSH_EVERY_MS,
   CLOSED_APP_MS, SWEEP_MS, SUPERSEDED_POLL_AFTER_MS, UNHELD_POLL_AFTER_MS,
 };

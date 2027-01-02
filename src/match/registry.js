@@ -1373,7 +1373,7 @@ function createMatchRegistry({
   }
 
   // POST /v1/party/join, after the route's checks (the database's, read before: none under the lock). p: {uid, uname,
-  // guest, inviter: {uid, uname, guest?}, via: 'friend' | 'link', wire, fp}. Resolves {result: 'ok', party: id | null,
+  // guest, inviter: {uid, uname, guest?, open? (RJ 632: false when no app of theirs is open)}, via: 'friend' | 'link', wire, fp}. Resolves {result: 'ok', party: id | null,
   // joined} (null: the inviter cannot have a party; joined: this call put them in it, so the route reads the blocks
   // again against the members as they are now) or an error that changed nothing: PARTY_FULL, PARTY_OTHER_VERSION,
   // PARTY_MATCH_FULL. RJ 612: the loadouts are read first (readLoadouts()), so the joiner's first view and every member's
@@ -1429,7 +1429,10 @@ function createMatchRegistry({
       let party = target;
       if (!party) {
         party = parties.create(p.inviter);
-        logger.info(`[party] ${party.id} made: ${p.inviter.uid} leads`);
+        // RJ 632: a leader whose app is not open is away from the party's first moment, not ONLINE_MS later.
+        const there = p.inviter.open !== false;
+        if (!there) parties.markAway(p.inviter.uid);
+        logger.info(`[party] ${party.id} made: ${p.inviter.uid} leads${there ? '' : ', away'}`);
       }
       const m = parties.add(party, { uid: p.uid, uname: p.uname, guest: p.guest, via: p.via, viaUid: p.inviter.uid });
       wearAll(party, worn);
@@ -1538,6 +1541,13 @@ function createMatchRegistry({
     if (JSON.stringify(worn) !== was) logger.info(`[party] ${party.id}: ${uid}'s loadout changed`);
     noteParties();
     return true;
+  }
+
+  // POST /v1/me/closed by <uid> (RJ 632), the last of their apps open: they leave their party, and no party is made around
+  // them until they poll again. Resolves whether they were in one.
+  function appClosed(uid) {
+    parties.appClosed(uid);
+    return leaveParty(uid, 'their app closed');
   }
 
   // POST /v1/party/away by <uid>: their app is away until its next poll. Outside the lock: it touches no lobby.
@@ -1914,6 +1924,7 @@ function createMatchRegistry({
     // RJ 604: parties.
     joinParty,
     leaveParty,
+    appClosed,
     kickParty,
     returnParty,
     markAway,

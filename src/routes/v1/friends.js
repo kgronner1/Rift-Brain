@@ -171,6 +171,7 @@ function registerFriendRoutes(router, {
   }));
 
   router.post('/friends/:user_id/invite', requireSession, flagOn, route(async (req, res) => {
+    const mark = social.closeMark();
     const to = requireUserId(req.params.user_id);
     const me = await friendAccount(req);
     rateLimited(limiter.hit('friend-invite-uid', String(me.user_id), INVITES_PER_HOUR, HOUR_MS));
@@ -180,11 +181,11 @@ function registerFriendRoutes(router, {
     const invite = social.invite(me.user_id, me.username, to, { canPush: await social.canPush(to) });
     // A block or unfriend that landed between the check and the invite dropped the pair's invites before this one
     // existed: look again now it does, and take it back (its write commits before its route drops anything, so one of
-    // the two always sees the other).
+    // the two always sees the other). The same for the inviter's own app closing meanwhile (RJ 632).
     let still = false;
     try {
       const again = await friends.friendRelation(me.user_id, to);
-      still = again.friends && !again.blocked;
+      still = again.friends && !again.blocked && !social.closedSince(me.user_id, mark);
     } finally {
       if (!still) social.dropInvite(me.user_id, to);
     }
@@ -204,19 +205,25 @@ function registerFriendRoutes(router, {
     };
     res.on('close', onClose);
     if (req.socket && req.socket.destroyed) gone.abort();
+    const mark = social.closeMark();
+    const { install } = req.rjClient;
     try {
       const party = req.query.party === '1';
       const me = await (party ? account(req) : friendAccount(req));
-      // RJ 604: a poll is word from the app, refused RATE_LIMITED or not (a member over the limit is not away).
-      if (match) {
+      // RJ 604: a poll is word from the app, refused RATE_LIMITED or not (a member over the limit is not away). Not one
+      // whose app has closed since (RJ 632).
+      const closed = social.closedSince(me.user_id, mark, install);
+      if (match && !closed) {
         const c = req.rjClient;
         match.notePoll(me.user_id, { wire: c.wire, fp: c.fp, party, uname: me.username, guest: me.guest });
       }
-      if (!gone.signal.aborted) social.heard(me.user_id);
+      if (!gone.signal.aborted && !closed) social.heard(me.user_id);
       rateLimited(limiter.hit('social-poll-uid', String(me.user_id), SOCIAL_POLLS_PER_HOUR, HOUR_MS));
       const since = typeof req.query.since === 'string' && req.query.since.length <= SINCE_MAX ? req.query.since : null;
       if (gone.signal.aborted) return;
-      const data = await social.poll(me.user_id, { since, waitSec: req.query.wait, signal: gone.signal, party });
+      const data = await social.poll(me.user_id, {
+        since, waitSec: req.query.wait, signal: gone.signal, party, install, mark,
+      });
       if (data === null || gone.signal.aborted) return;
       sendOk(res, data);
     } finally {

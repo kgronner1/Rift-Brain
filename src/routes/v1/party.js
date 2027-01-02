@@ -33,6 +33,7 @@
 //   partyLoadout), so {party} carries what each member wears; a read that fails refuses nothing (logged). AUTH_INVALID
 //   when the caller's finds no such account: deleted since the account check above (not while the shop is closed: no
 //   read).
+// - RJ 632: a party made around an inviter with no app open (social.isOpen()) has them `away` from its first moment.
 // - A join that put the caller in a party reads it all again against the members as they are now, as join_user's
 //   recheck does (routes/v1/match.js): a block or unfriend that landed between the first read and the join, or a
 //   member who joined meanwhile with a block against the caller, takes the caller out again (LEAVE's path) and refuses
@@ -76,13 +77,14 @@ function partiesOn(config) {
   return f.parties === true && f.friends === true;
 }
 
-// match: the registry. social: the hub (invitersOf, dropInvite, partyView). friends: storage/friends.js; accounts:
+// match: the registry. social: the hub (invitersOf, dropInvite, partyView, isOpen). friends: storage/friends.js; accounts:
 // {findAccount} (storage/users.js); invites: {findInvite} (storage/invites.js); tests pass their own.
 function registerPartyRoutes(router, {
   requireSession, config, limiter, rateLimited, now = () => Date.now(), match, social, friends = friendStore,
   accounts = userStore, invites = inviteStore,
 }) {
   router.post('/party/join', requireSession, route(async (req, res) => {
+    const mark = social.closeMark();
     const b = body(req);
     const byFriend = b.friend !== undefined;
     if (byFriend === (b.invite !== undefined)) fail('VALIDATION', { message: 'Send the invite to join, or the friend.' });
@@ -112,6 +114,7 @@ function registerPartyRoutes(router, {
       if (await friends.blockedEitherWay(me.user_id, invite.user_id)) fail('INVITE_INVALID');
       inviter = { uid: invite.user_id, uname: invite.username };
     }
+    inviter.open = social.isOpen(inviter.uid);
 
     // Outside the registry's lock: a block between the caller and any member of <uids> but the inviter (the inviter's
     // relation is read just above, and again after the join).
@@ -131,6 +134,10 @@ function registerPartyRoutes(router, {
     };
     const refused = await blockWith(match.partyMates(inviter.uid) || []);
     if (refused) fail(refused);
+    // RJ 632: the caller's app may close while this is on its way, with no party to leave yet: looked at before the join
+    // and after it.
+    const closed = () => social.closedSince(me.user_id, mark);
+    if (closed()) fail('INVITE_INVALID');
     const c = req.rjClient;
     const r = await match.joinParty({
       uid: me.user_id, uname: me.username, guest: me.guest, inviter, via: byFriend ? 'friend' : 'link',
@@ -140,6 +147,10 @@ function registerPartyRoutes(router, {
     if (r.party === null) {
       sendOk(res, { party: null });
       return;
+    }
+    if (r.joined && closed()) {
+      await match.leaveParty(me.user_id, 'their app closed as they joined');
+      fail('INVITE_INVALID');
     }
     if (r.joined) {
       const raced = (await inviterAgain()) || (await blockWith(match.partyMates(me.user_id) || []));
